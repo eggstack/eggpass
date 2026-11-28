@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 #
-# Manually probe candidate image-generation routes through a running EggPass.
+# Post-enablement smoke test for candidate image-generation routes, through a
+# running EggPass.
+#
+# Before a route is enabled this script measures proxy state only: a candidate
+# that no provider spec declares is answered with EggPass's own 404 before any
+# upstream request is made, so ENABLED=no says nothing about the provider. Use
+# `eggpass probe media` to measure the provider, and run this script afterwards
+# to confirm the proxy still forwards an enabled route.
 #
 # Usage:
 #   EGGPASS_API_KEY=... scripts/probe-media-endpoints.sh
 #   EGGPASS_BASE_URL=http://127.0.0.1:8787 EGGPASS_API_KEY=... scripts/probe-media-endpoints.sh
 #   EGGPASS_XAI_MODEL=grok-2-image EGGPASS_OPENAI_MODEL=gpt-image-1 scripts/probe-media-endpoints.sh
 #
-# The server must be running with a signed-in account for each candidate.
+# After enablement the server must be running with a signed-in account for each
+# candidate.
 # Optional model overrides: EGGPASS_XAI_MODEL and EGGPASS_OPENAI_MODEL.
+# The bundled defaults are historical. After enablement, set each override to
+# the model that route was probed with, because a stale slug answers a
+# model-level 404 that is not a route failure.
 # The script prints only each HTTP status and Content-Type, never the response
 # body, response headers, or API key. A non-2xx result is not enabled.
 

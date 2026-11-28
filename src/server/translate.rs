@@ -46,8 +46,6 @@ const CARRIED: &[&str] = &[
     "stream",
     "store",
     "service_tier",
-    "modalities",
-    "audio",
 ];
 
 pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError> {
@@ -65,6 +63,61 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError>
     };
     let mut output = serde_json::Map::new();
     for (field, value) in object {
+        if matches!(field.as_str(), "modalities" | "audio") && value.is_null() {
+            // Optional output configuration serialized as null is unset.
+            continue;
+        }
+        if field == "modalities" {
+            let Some(modalities) = value.as_array() else {
+                return Err(unsupported_parameter(
+                    "modalities",
+                    "must be an array containing only text for the translated path",
+                ));
+            };
+            if modalities.is_empty() {
+                return Err(unsupported_parameter(
+                    "modalities",
+                    "must contain text or use the native Responses API for other modalities",
+                ));
+            }
+            if modalities
+                .iter()
+                .all(|modality| modality.as_str() == Some("text"))
+            {
+                // Text is the translated path's only output modality. It is
+                // the default, so omit the Chat-only field rather than pass
+                // it through to the Responses endpoint.
+                continue;
+            }
+            if modalities
+                .iter()
+                .any(|modality| modality.as_str() == Some("audio"))
+            {
+                return Err(TranslateError::new(
+                    "audio_requires_responses",
+                    "audio output modalities require the native Responses API",
+                ));
+            }
+            if modalities
+                .iter()
+                .any(|modality| modality.as_str() == Some("image"))
+            {
+                return Err(TranslateError::new(
+                    "image_requires_responses",
+                    "image output modalities require the native Responses API",
+                ));
+            }
+            return Err(unsupported_parameter(
+                "modalities",
+                "contains a modality with no translated Chat Completions mapping",
+            ));
+        }
+        if field == "audio" {
+            return Err(TranslateError::new(
+                "audio_requires_responses",
+                "Chat audio output configuration requires the native Responses API",
+            ));
+        }
         if crate::provider::openai::REJECTED_FIELDS.contains(&field.as_str()) {
             // This is provider policy from the live route, not an omission; passing these through makes the upstream reject the whole request.
             continue;
@@ -113,8 +166,12 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError>
             json!({"format":map_response_format(format)?}),
         );
     }
+    // A float 1.0 names the same single choice as the integer 1; anything
+    // else has no Responses equivalent. `as_u64` returns `None` for floats,
+    // so both spellings are checked.
     if let Some(n) = object.get("n").filter(|value| !value.is_null())
         && n.as_u64() != Some(1)
+        && n.as_f64() != Some(1.0)
     {
         return Err(unsupported_parameter(
             "n",
@@ -433,16 +490,18 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             let id = item.get("id").and_then(Value::as_str).unwrap_or("unknown");
-            if kind == "image_generation_call" || kind.starts_with("audio") {
+            if kind == "function_call" || kind == "reasoning" {
+                // Tool calls and thinking are projected separately via
+                // response_tool_calls / response_reasoning below.
+                continue;
+            }
+            if kind != "message" {
                 return Err(TranslateError::new(
                     "unmappable_output_item",
                     format!(
                         "Responses output item {kind} (id {id}) has no Chat Completions equivalent"
                     ),
                 ));
-            }
-            if kind != "message" {
-                continue;
             }
             for part in item
                 .get("content")
@@ -451,7 +510,15 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
                 .flatten()
             {
                 match part.get("type").and_then(Value::as_str).unwrap_or("unknown") {
-                    "output_text" => parts.push(json!({"type":"text","text":part.get("text").and_then(Value::as_str).unwrap_or("")})),
+                    "output_text" => {
+                        // Web-search citations arrive as `annotations` on the text part. The Chat
+                        // Completions string shape has nowhere to carry them, so a populated
+                        // list is named rather than stripped.
+                        if part.get("annotations").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
+                            return Err(TranslateError::new("unmappable_output_item", format!("Responses output content part output_text in item {id} carries annotations with no Chat Completions equivalent")));
+                        }
+                        parts.push(json!({"type":"text","text":part.get("text").and_then(Value::as_str).unwrap_or("")}));
+                    }
                     "refusal" => parts.push(json!({"type":"refusal","refusal":part.get("refusal").and_then(Value::as_str).unwrap_or("")})),
                     other => return Err(TranslateError::new("unmappable_output_item", format!("Responses output content part {other} in item {id} has no Chat Completions equivalent"))),
                 }
@@ -464,7 +531,7 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
     {
         content = Value::Array(parts);
     }
-    let tool_calls = response_tool_calls(&value);
+    let tool_calls = response_tool_calls(&value)?;
     let mut reason = finish_reason(&value);
     if !tool_calls.is_empty() {
         reason = "tool_calls";
@@ -479,12 +546,22 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
     if !reasoning.is_empty() {
         choices[0]["message"]["reasoning_content"] = json!(reasoning);
     }
-    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+    let upstream_error = value.get("error").filter(|error| !error.is_null());
+    if upstream_error.is_some() {
         choices[0]["message"] = json!({"role":"assistant","content":Value::Null});
         choices[0]["finish_reason"] = json!("error");
-        let _ = error;
     }
     let mut output = json!({"id":chat_id(value.get("id").and_then(Value::as_str)),"object":"chat.completion","created":now_unix(),"model":value.get("model").and_then(Value::as_str).unwrap_or(""),"choices":choices});
+    if let Some(error) = upstream_error {
+        let mut mapped = json!({
+            "message": error.get("message").and_then(Value::as_str).unwrap_or("the request failed"),
+            "type": error.get("type").and_then(Value::as_str).unwrap_or("server_error"),
+        });
+        if let Some(code) = error.get("code").and_then(Value::as_str) {
+            mapped["code"] = json!(code);
+        }
+        output["error"] = mapped;
+    }
     if let Some(usage) = responses_usage_to_chat(value.get("usage")) {
         output["usage"] = usage;
     }
@@ -501,33 +578,55 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
 ///
 /// The `call_id` is the client's handle on the call, so it is preferred over
 /// the item's own id.
-fn response_tool_calls(value: &Value) -> Vec<Value> {
+///
+/// A call without a name is a named error, not a drop: an empty function name
+/// is not a call a client can make, and omitting the item would turn a failed
+/// answer into an empty success.
+fn response_tool_calls(value: &Value) -> Result<Vec<Value>, TranslateError> {
     let Some(output) = value.get("output").and_then(Value::as_array) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
-    output
-        .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
-        .filter_map(|item| {
-            let name = item.get("name").and_then(Value::as_str)?;
-            let arguments = item
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let id = item
-                .get("call_id")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("id").and_then(Value::as_str))
-                .unwrap_or_default();
+    let mut calls = Vec::new();
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            return Err(nameless_function_call_error(item));
+        };
+        let arguments = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .unwrap_or_default();
 
-            Some(json!({
-                "id": id,
-                "type": "function",
-                "function": { "name": name, "arguments": arguments },
-            }))
-        })
-        .collect()
+        calls.push(json!({
+            "id": id,
+            "type": "function",
+            "function": { "name": name, "arguments": arguments },
+        }));
+    }
+    Ok(calls)
+}
+
+/// The named error for a `function_call` with no usable name.
+fn nameless_function_call_error(item: &Value) -> TranslateError {
+    let id = item
+        .get("call_id")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("id").and_then(Value::as_str))
+        .unwrap_or("unknown");
+    TranslateError::new(
+        "unmappable_output_item",
+        format!(
+            "Responses output item function_call (id {id}) has no function name and cannot be mapped to a Chat Completions tool call"
+        ),
+    )
 }
 
 /// The assistant text in a Responses object.
@@ -677,6 +776,23 @@ pub struct ResponsesToChatStream<R> {
     refusal_deltas: Vec<String>,
 }
 
+/// Detect annotations anywhere in a final/done stream event. Provider versions
+/// may expose them on the annotation event, a completed content part, an item,
+/// or the terminal response object.
+fn has_populated_annotations(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(key, nested)| {
+            (key == "annotations"
+                && nested
+                    .as_array()
+                    .is_some_and(|annotations| !annotations.is_empty()))
+                || has_populated_annotations(nested)
+        }),
+        Value::Array(values) => values.iter().any(has_populated_annotations),
+        _ => false,
+    }
+}
+
 impl<R: Read> ResponsesToChatStream<R> {
     /// Wrap an upstream event stream.
     pub fn new(source: R) -> ResponsesToChatStream<R> {
@@ -824,6 +940,24 @@ impl<R: Read> ResponsesToChatStream<R> {
             }
         }
 
+        if has_populated_annotations(event) {
+            let item_id = event
+                .get("item_id")
+                .or_else(|| event.pointer("/item/id"))
+                .and_then(Value::as_str);
+            self.unmappable_item = Some(match item_id {
+                Some(id) => format!(
+                    "Responses stream event {kind} for item {id} carries annotations with no Chat Completions equivalent"
+                ),
+                None => format!(
+                    "Responses stream event {kind} carries annotations with no Chat Completions equivalent"
+                ),
+            });
+            // Let terminal events reach the terminal-error/suppression logic.
+            if !matches!(kind, "response.completed" | "response.incomplete") {
+                return Vec::new();
+            }
+        }
         if kind.starts_with("response.image_generation_call.") {
             let id = event
                 .get("item_id")
@@ -834,13 +968,29 @@ impl<R: Read> ResponsesToChatStream<R> {
             ));
             return Vec::new();
         }
+        // Annotation events have nowhere to go in the Chat shape: a populated
+        // annotation list is named rather than stripped.
+        if kind == "response.output_text.annotation.added" {
+            let id = event
+                .get("item_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            self.unmappable_item = Some(format!(
+                "Responses output content part output_text in item {id} carries annotations with no Chat Completions equivalent"
+            ));
+            return Vec::new();
+        }
         if matches!(
             kind,
             "response.output_item.added" | "response.output_item.done"
         ) && let Some(item) = event.get("item")
         {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if item_type == "image_generation_call" || item_type.starts_with("audio") {
+            // Function calls are announced by the arms below, reasoning arrives
+            // as summary deltas, and message text arrives as output deltas.
+            // Anything else has no Chat Completions equivalent and must fail
+            // loud rather than vanish.
+            if item_type != "function_call" && item_type != "reasoning" && item_type != "message" {
                 let id = item.get("id").and_then(Value::as_str).unwrap_or("unknown");
                 self.unmappable_item = Some(format!(
                     "Responses output item {item_type} (id {id}) has no Chat Completions equivalent"
@@ -863,7 +1013,11 @@ impl<R: Read> ResponsesToChatStream<R> {
                     .get("call_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    self.unmappable_item =
+                        Some(nameless_function_call_error(item).message().to_string());
+                    return Vec::new();
+                };
                 let index = self.register_tool_call(item_id, call_id, name);
                 self.announce_tool_call(index)
             }
@@ -918,7 +1072,11 @@ impl<R: Read> ResponsesToChatStream<R> {
                     .get("call_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    self.unmappable_item =
+                        Some(nameless_function_call_error(item).message().to_string());
+                    return Vec::new();
+                };
                 let index = self.register_tool_call(item_id, call_id, name);
                 let mut out = self.announce_tool_call(index);
                 let arguments = item
@@ -1055,18 +1213,25 @@ impl<R: Read> ResponsesToChatStream<R> {
                 out
             }
             "response.failed" => {
-                let message = event
+                let upstream_error = event
                     .get("response")
-                    .and_then(|response| response.get("error"))
-                    .map(|error| {
-                        error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("the request failed")
-                            .to_string()
-                    })
-                    .unwrap_or_else(|| "the request failed".to_string());
-                let chunk = json!({
+                    .and_then(|response| response.get("error"));
+                let message = upstream_error
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("the request failed");
+                let error_type = upstream_error
+                    .and_then(|error| error.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("server_error");
+                let mut error = json!({"message":message,"type":error_type});
+                if let Some(code) = upstream_error
+                    .and_then(|error| error.get("code"))
+                    .and_then(Value::as_str)
+                {
+                    error["code"] = json!(code);
+                }
+                let mut chunk = json!({
                     "id": self.id,
                     "object": "chat.completion.chunk",
                     "created": self.created,
@@ -1076,8 +1241,8 @@ impl<R: Read> ResponsesToChatStream<R> {
                         "delta": {},
                         "finish_reason": "error",
                     }],
-                    "error": { "message": message, "type": "server_error" },
                 });
+                chunk["error"] = error;
                 let mut out = encode_event(&chunk);
                 out.extend_from_slice(b"data: [DONE]\n\n");
                 out
@@ -1675,7 +1840,7 @@ mod tests {
     fn a_failed_event_becomes_an_error_chunk() {
         let events = concat!(
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n",
-            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"nope\"}}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"rate_limit_error\",\"code\":\"quota_fixture\",\"message\":\"nope\"}}}\n\n",
         );
 
         let mut translator = ResponsesToChatStream::new(events.as_bytes());
@@ -1683,6 +1848,8 @@ mod tests {
         translator.read_to_string(&mut out).unwrap();
 
         assert!(out.contains("\"finish_reason\":\"error\""), "{out}");
+        assert!(out.contains("\"type\":\"rate_limit_error\""), "{out}");
+        assert!(out.contains("\"code\":\"quota_fixture\""), "{out}");
         assert!(out.contains("nope"), "{out}");
     }
 
@@ -1729,6 +1896,9 @@ mod tests {
             Value::Null,
             "{value}"
         );
+        assert_eq!(value["error"]["message"], "it broke", "{value}");
+        assert_eq!(value["error"]["code"], "server_error", "{value}");
+        assert_eq!(value["error"]["type"], "server_error", "{value}");
     }
 
     #[test]
@@ -1891,12 +2061,615 @@ mod tests {
     }
 
     #[test]
+    fn a_nameless_function_call_fails_loud_before_content() {
+        let stream = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"call_fixture\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        let output = translate(stream, 4096);
+        assert!(output.contains(r#""finish_reason":"error""#), "{output}");
+        assert!(
+            output.contains(r#""code":"unmappable_output_item""#),
+            "{output}"
+        );
+        assert!(output.contains("call_fixture"), "{output}");
+        assert!(!output.contains("\"tool_calls\""), "{output}");
+        assert!(output.contains("data: [DONE]"), "{output}");
+    }
+
+    #[test]
+    fn carried_request_field_decisions_are_pinned_table_driven() {
+        let cases = [
+            ("model", json!("fixture"), "model", json!("fixture")),
+            (
+                "tool_choice",
+                json!({"type":"function","function":{"name":"lookup"}}),
+                "tool_choice",
+                json!({"type":"function","name":"lookup"}),
+            ),
+            (
+                "parallel_tool_calls",
+                json!(true),
+                "parallel_tool_calls",
+                json!(true),
+            ),
+            (
+                "reasoning",
+                json!({"effort":"low"}),
+                "reasoning",
+                json!({"effort":"low"}),
+            ),
+            (
+                "max_output_tokens",
+                json!(40),
+                "max_output_tokens",
+                json!(40),
+            ),
+            ("stream", json!(false), "stream", json!(false)),
+            ("store", json!(false), "store", json!(false)),
+            (
+                "service_tier",
+                json!("priority"),
+                "service_tier",
+                json!("priority"),
+            ),
+        ];
+        assert_eq!(
+            cases.len(),
+            CARRIED.len(),
+            "every carried field needs a case"
+        );
+        for field in CARRIED {
+            let (_, input, output_field, expected) = cases
+                .iter()
+                .find(|(candidate, _, _, _)| candidate == field)
+                .unwrap_or_else(|| panic!("missing carried-field case for {field}"));
+            let mut request = json!({"model":"fixture","messages":[]});
+            request[*field] = input.clone();
+            let output: Value = serde_json::from_slice(
+                &chat_request_to_responses(&serde_json::to_vec(&request).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(output.get(*output_field), Some(expected), "field {field}");
+        }
+    }
+
+    #[test]
+    fn refusal_arms_are_named_and_mappings_are_pinned_table_driven() {
+        let refused = [
+            ("stop", json!(["stop"]), "unsupported_parameter", "stop"),
+            ("seed", json!(7), "unsupported_parameter", "seed"),
+            (
+                "logit_bias",
+                json!({"1":1}),
+                "unsupported_parameter",
+                "logit_bias",
+            ),
+            (
+                "prediction",
+                json!({"type":"content"}),
+                "unsupported_parameter",
+                "prediction",
+            ),
+            (
+                "web_search_options",
+                json!({}),
+                "unsupported_parameter",
+                "web_search_options",
+            ),
+            (
+                "function_call",
+                json!("auto"),
+                "unsupported_parameter",
+                "function_call",
+            ),
+            ("functions", json!([]), "unsupported_parameter", "functions"),
+            ("logprobs", json!(true), "unsupported_parameter", "logprobs"),
+            (
+                "presence_penalty",
+                json!(0.5),
+                "unsupported_parameter",
+                "presence_penalty",
+            ),
+            (
+                "frequency_penalty",
+                json!(-0.5),
+                "unsupported_parameter",
+                "frequency_penalty",
+            ),
+            ("n", json!(2), "unsupported_parameter", "n"),
+            ("n", json!("1"), "unsupported_parameter", "n"),
+            (
+                "stream_options",
+                json!({"unsupported_key":true}),
+                "unsupported_parameter",
+                "unsupported_key",
+            ),
+            (
+                "modalities",
+                json!(["image"]),
+                "image_requires_responses",
+                "modalities",
+            ),
+            (
+                "modalities",
+                json!(["audio"]),
+                "audio_requires_responses",
+                "modalities",
+            ),
+            (
+                "audio",
+                json!({"voice":"alloy"}),
+                "audio_requires_responses",
+                "audio",
+            ),
+            (
+                "modalities",
+                json!(["text", "image"]),
+                "image_requires_responses",
+                "modalities",
+            ),
+            (
+                "modalities",
+                json!(["text", "audio"]),
+                "audio_requires_responses",
+                "modalities",
+            ),
+            (
+                "modalities",
+                json!("text"),
+                "unsupported_parameter",
+                "must be an array containing only text",
+            ),
+            (
+                "modalities",
+                json!([]),
+                "unsupported_parameter",
+                "must contain text",
+            ),
+            (
+                "modalities",
+                json!(["video"]),
+                "unsupported_parameter",
+                "no translated Chat Completions mapping",
+            ),
+            (
+                "modalities",
+                json!([1]),
+                "unsupported_parameter",
+                "no translated Chat Completions mapping",
+            ),
+            (
+                "stream_options",
+                json!("include_usage"),
+                "unsupported_parameter",
+                "must be an object containing only include_usage",
+            ),
+            (
+                "reasoning_effort",
+                json!(1),
+                "unsupported_parameter",
+                "must be a string",
+            ),
+            (
+                "max_tokens",
+                json!("40"),
+                "unsupported_parameter",
+                "must be a non-negative integer",
+            ),
+            (
+                "presence_penalty",
+                json!("x"),
+                "unsupported_parameter",
+                "must be zero",
+            ),
+            (
+                "logprobs",
+                json!("yes"),
+                "unsupported_parameter",
+                "must be a boolean",
+            ),
+            (
+                "response_format",
+                json!({}),
+                "unsupported_parameter",
+                "requires a string type",
+            ),
+            (
+                "response_format",
+                json!({"type":"json_schema"}),
+                "unsupported_parameter",
+                "must be an object",
+            ),
+            (
+                "response_format",
+                json!({"type":"bogus"}),
+                "unsupported_parameter",
+                "unknown type",
+            ),
+            (
+                "unlisted_option",
+                json!(true),
+                "unsupported_parameter",
+                "unlisted_option",
+            ),
+        ];
+        for (field, input, code, named) in refused {
+            let mut request = json!({"model":"fixture","messages":[]});
+            request[field] = input;
+            let error = chat_request_to_responses(&serde_json::to_vec(&request).unwrap())
+                .expect_err("field must be refused by name");
+            assert_eq!(error.code(), code, "field {field}: {}", error.message());
+            assert!(
+                error.message().contains(named),
+                "field {field}: {}",
+                error.message()
+            );
+        }
+
+        // Text-only modalities are the default and therefore an intentional
+        // no-op; stream_options.include_usage is also validated then omitted.
+        let request = br#"{"model":"fixture","messages":[],"modalities":["text"],"stream_options":{"include_usage":true}}"#;
+        let output: Value =
+            serde_json::from_slice(&chat_request_to_responses(request).unwrap()).unwrap();
+        assert!(output.get("modalities").is_none());
+        assert!(output.get("stream_options").is_none());
+
+        for field in ["modalities", "audio"] {
+            let request = json!({"model":"fixture","messages":[],(field):Value::Null});
+            let output: Value = serde_json::from_slice(
+                &chat_request_to_responses(&serde_json::to_vec(&request).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                output.get(field).is_none(),
+                "null {field} should be treated as unset"
+            );
+        }
+
+        let request = json!({
+            "model":"fixture",
+            "messages":[],
+            "response_format":{"type":"json_object"},
+            "reasoning_effort":"high",
+            "max_completion_tokens":31
+        });
+        let output: Value = serde_json::from_slice(
+            &chat_request_to_responses(&serde_json::to_vec(&request).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output["text"]["format"]["type"], "json_object");
+        assert_eq!(output["reasoning"]["effort"], "high");
+        assert_eq!(output["max_output_tokens"], 31);
+        assert!(output.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn n_integer_one_and_float_one_are_no_ops() {
+        for n in [json!(1), json!(1.0)] {
+            let request = json!({"model":"fixture","messages":[],"n":n});
+            let output: Value = serde_json::from_slice(
+                &chat_request_to_responses(&serde_json::to_vec(&request).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert!(output.get("n").is_none());
+        }
+    }
+
+    #[test]
+    fn multiple_text_parts_remain_separate_responses_parts() {
+        let request = br#"{"model":"fixture","messages":[{"role":"user","content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}]}"#;
+        let output: Value =
+            serde_json::from_slice(&chat_request_to_responses(request).unwrap()).unwrap();
+        assert_eq!(output["input"][0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            output["input"][0]["content"][0],
+            json!({"type":"input_text","text":"first"})
+        );
+        assert_eq!(
+            output["input"][0]["content"][1],
+            json!({"type":"input_text","text":"second"})
+        );
+    }
+
+    #[test]
+    fn non_message_output_items_fail_loud_with_their_kind_and_id() {
+        for kind in ["web_search_call", "file_search_call", "mcp_call", "audio"] {
+            let response = json!({
+                "id":"resp_fixture",
+                "status":"completed",
+                "output":[{"type":kind,"id":"item_fixture"}]
+            });
+            let error = responses_to_chat_completion(&serde_json::to_vec(&response).unwrap())
+                .expect_err("unmappable output must not become empty content");
+            assert_eq!(error.code(), "unmappable_output_item");
+            assert!(error.message().contains(kind), "{}", error.message());
+            assert!(
+                error.message().contains("item_fixture"),
+                "{}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn a_nameless_function_call_is_named_not_dropped() {
+        let response = json!({
+            "id":"resp_fixture",
+            "status":"completed",
+            "output":[{"type":"function_call","id":"item_fixture","call_id":"call_fixture","arguments":"{}"}]
+        });
+        let error = responses_to_chat_completion(&serde_json::to_vec(&response).unwrap())
+            .expect_err("a nameless function call must not become an empty success");
+        assert_eq!(error.code(), "unmappable_output_item");
+        assert!(
+            error.message().contains("call_fixture"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn populated_output_text_annotations_fail_loud() {
+        let response = br#"{"id":"resp_fixture","status":"completed","output":[{"type":"message","id":"msg_fixture","content":[{"type":"output_text","text":"cited","annotations":[{"type":"url_citation"}]}]}]}"#;
+        let error =
+            responses_to_chat_completion(response).expect_err("annotations cannot be dropped");
+        assert_eq!(error.code(), "unmappable_output_item");
+        assert!(error.message().contains("annotations"));
+        assert!(error.message().contains("msg_fixture"));
+    }
+
+    #[test]
+    fn a_late_unmappable_item_keeps_the_existing_stream_terminal_semantics() {
+        let stream = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"already sent\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"file_search_call\",\"id\":\"late_item\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        let output = translate(stream, 4096);
+        assert!(output.contains("already sent"), "{output}");
+        assert!(!output.contains("unmappable_output_item"), "{output}");
+        assert!(output.contains(r#""finish_reason":"stop""#), "{output}");
+        assert!(output.contains("data: [DONE]"), "{output}");
+    }
+
+    #[test]
+    fn an_annotation_stream_event_fails_loud_when_no_chat_text_was_emitted() {
+        let stream = concat!(
+            "data: {\"type\":\"response.output_text.annotation.added\",\"item_id\":\"msg_fixture\",\"annotation\":{\"type\":\"url_citation\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        let output = translate(stream, 4096);
+        assert!(output.contains(r#""finish_reason":"error""#), "{output}");
+        assert!(
+            output.contains(r#""code":"unmappable_output_item""#),
+            "{output}"
+        );
+        assert!(output.contains("msg_fixture"), "{output}");
+        assert!(output.contains("data: [DONE]"), "{output}");
+    }
+
+    #[test]
+    fn final_stream_events_with_annotations_fail_loud_before_chat_text() {
+        let annotated_content = json!({
+            "type":"output_text",
+            "text":"cited",
+            "annotations":[{"type":"url_citation"}]
+        });
+        let cases = [
+            json!({
+                "type":"response.output_text.done",
+                "item_id":"msg_fixture",
+                "text":"cited",
+                "annotations":[{"type":"url_citation"}]
+            }),
+            json!({
+                "type":"response.output_item.done",
+                "item":{"type":"message","id":"msg_fixture","content":[annotated_content.clone()]}
+            }),
+            json!({
+                "type":"response.completed",
+                "response":{
+                    "id":"resp_fixture",
+                    "status":"completed",
+                    "output":[{"type":"message","id":"msg_fixture","content":[annotated_content]}]
+                }
+            }),
+        ];
+
+        for event in cases {
+            let kind = event["type"].as_str().unwrap();
+            let mut stream = format!("data: {}\n\n", serde_json::to_string(&event).unwrap());
+            if kind != "response.completed" {
+                stream.push_str("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n");
+            }
+            let output = translate(&stream, 4096);
+            assert!(
+                output.contains(r#""finish_reason":"error""#),
+                "{kind}: {output}"
+            );
+            assert!(
+                output.contains(r#""code":"unmappable_output_item""#),
+                "{kind}: {output}"
+            );
+            assert!(output.contains("annotations"), "{kind}: {output}");
+            assert!(output.contains("data: [DONE]"), "{kind}: {output}");
+        }
+    }
+
+    /// Every key a recorded probe may carry.
+    ///
+    /// A closed list is the point: a field that is not here cannot reach the
+    /// fixture by accident, so a body, a prompt, or a credential cannot slip
+    /// in under a new name. A legitimate new metadata field extends this list
+    /// deliberately.
+    const ALLOWED_METADATA_KEYS: &[&str] = &[
+        "record_type",
+        "captured_on",
+        "retained_material",
+        "probes",
+        "provider_media_probes",
+        "case",
+        "request_shape",
+        "http_status",
+        "content_type",
+        "response_bytes",
+        "error_type",
+        "error_code",
+        "classification",
+        "response_content_shape",
+        "finish_reason",
+        "content_part_type",
+        "text_part_count",
+        "field",
+        "values",
+        "value_shape",
+        "candidates",
+        "provider",
+        "enabled",
+        // What a direct provider probe reports. These come from
+        // `eggpass probe media`, so a recorded row is produced by the tool
+        // rather than transcribed by hand.
+        "candidate_path",
+        "probe_method",
+        "request_model",
+        "auth_mode",
+        "upstream_origin",
+        "content_type_accepted",
+        "upstream_error_type",
+        "upstream_error_code",
+        "signal_source",
+        "measured",
+        "provider_signal",
+        "upstream_contacted",
+    ];
+
+    /// Reject any key that is not in the reviewed list, at any depth.
+    fn assert_only_allowlisted_metadata_keys(value: &Value, path: &str) {
+        match value {
+            Value::Object(object) => {
+                for (key, nested) in object {
+                    assert!(
+                        ALLOWED_METADATA_KEYS.contains(&key.as_str()),
+                        "{path}.{key} is not a reviewed metadata field"
+                    );
+                    assert_only_allowlisted_metadata_keys(nested, &format!("{path}.{key}"));
+                }
+            }
+            Value::Array(values) => {
+                for (index, nested) in values.iter().enumerate() {
+                    assert_only_allowlisted_metadata_keys(nested, &format!("{path}[{index}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn l1_probe_fixture_contains_only_sanitized_metadata() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/media/l1-live-probe-metadata.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["record_type"], "sanitized_live_probe_metadata");
+        assert_only_allowlisted_metadata_keys(&fixture, "l1");
+        let probes = fixture["probes"].as_array().expect("probe list");
+        for probe in probes {
+            assert!(probe.get("request_body").is_none());
+            assert!(probe.get("response_body").is_none());
+            assert!(probe.get("prompt").is_none());
+            assert!(probe.get("response_text").is_none());
+            assert!(
+                probe["probe_method"].is_string(),
+                "{}: every record says how it was measured",
+                probe["case"]
+            );
+        }
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe["case"] == "translated_chat_input_audio")
+        );
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe["case"] == "chat_modalities_text_only")
+        );
+        let disabled = probes
+            .iter()
+            .find(|probe| probe["case"] == "disabled_media_routes")
+            .expect("the disabled-route record");
+        assert_eq!(disabled["measured"], "proxy_route_enablement");
+        assert_eq!(disabled["provider_signal"], serde_json::json!(false));
+        assert_eq!(disabled["upstream_contacted"], serde_json::json!(false));
+        assert_eq!(
+            disabled["classification"], "historical_proxy_state_not_a_provider_measurement",
+            "a proxy-state row must say it is not a provider measurement"
+        );
+
+        // A direct provider measurement is the only recorded row that may
+        // claim a provider signal, and it may never have travelled through the
+        // proxy or kept a body.
+        let provider_probes = fixture["provider_media_probes"]
+            .as_array()
+            .expect("the direct provider probe list");
+        assert!(!provider_probes.is_empty());
+        for probe in provider_probes {
+            assert_eq!(
+                probe["probe_method"], "cli_direct",
+                "a direct provider probe never travels through the proxy"
+            );
+            assert_eq!(probe["signal_source"], "provider");
+            assert_eq!(probe["upstream_contacted"], serde_json::json!(true));
+            assert!(probe.get("response_body").is_none());
+        }
+        let confirmed = provider_probes
+            .iter()
+            .find(|probe| probe["http_status"] == 200)
+            .expect("the confirmed x.ai probe");
+        assert_eq!(confirmed["provider"], "xai");
+        assert_eq!(confirmed["content_type"], "application/json");
+        assert_eq!(confirmed["content_type_accepted"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn every_reported_probe_field_is_an_allowlisted_metadata_field() {
+        for key in crate::provider::media_probe::REPORT_KEYS {
+            assert!(
+                ALLOWED_METADATA_KEYS.contains(key),
+                "{key} is reported by the provider probe but is not an allowlisted metadata field"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "reviewed metadata field")]
+    fn a_metadata_key_outside_the_allowlist_is_rejected() {
+        let value = serde_json::json!({
+            "probes": [{ "case": "fixture", "response_body": "not reviewed" }],
+        });
+        assert_only_allowlisted_metadata_keys(&value, "l1");
+    }
+
+    #[test]
+    fn documented_stripped_fields_match_the_provider_policy() {
+        let docs = include_str!("../../docs/how-it-works.md");
+        let section = docs
+            .split_once("<!-- REJECTED_FIELDS:START -->")
+            .and_then(|(_, rest)| rest.split_once("<!-- REJECTED_FIELDS:END -->"))
+            .map(|(section, _)| section)
+            .expect("the stripped-field list has sync-guard markers");
+        let documented: Vec<&str> = section.split(char::from(96)).skip(1).step_by(2).collect();
+        assert_eq!(documented, crate::provider::openai::REJECTED_FIELDS);
+    }
+
+    #[test]
     fn every_advertised_image_model_is_accepted_for_every_provider_spec() {
         let catalogue: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/media/chatgpt-models.json"
         ))
         .unwrap();
-        let models = catalogue["models"]
+        let models: Vec<Value> = catalogue["models"]
             .as_array()
             .unwrap()
             .iter()
@@ -1904,14 +2677,36 @@ mod tests {
                 model["input_modalities"]
                     .as_array()
                     .is_some_and(|modalities| modalities.iter().any(|value| value == "image"))
-            });
+            })
+            .cloned()
+            .collect();
+        assert!(
+            models.len() >= 2,
+            "tests/fixtures/media/chatgpt-models.json must advertise at least two image models; otherwise this invariant is vacuous"
+        );
         for provider in crate::provider::ProviderId::all() {
-            let _spec = crate::provider::spec_for(provider, &crate::config::Config::default());
-            for model in models.clone() {
+            let spec = crate::provider::spec_for(provider, &crate::config::Config::default());
+            let expected_paths = match provider {
+                crate::provider::ProviderId::Xai => crate::provider::NativePaths::Both,
+                crate::provider::ProviderId::OpenAi => crate::provider::NativePaths::ResponsesOnly,
+            };
+            assert_eq!(
+                spec.native_paths,
+                expected_paths,
+                "provider spec drift for {}",
+                provider.as_str()
+            );
+            for model in &models {
                 let slug = model["slug"].as_str().unwrap();
                 let request = json!({"model":slug,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}]}]});
-                assert!(
-                    chat_request_to_responses(&serde_json::to_vec(&request).unwrap()).is_ok(),
+                let translated = chat_request_to_responses(&serde_json::to_vec(&request).unwrap())
+                    .unwrap_or_else(|err| {
+                        panic!("provider {} model {slug}: {err}", provider.as_str())
+                    });
+                let translated: Value = serde_json::from_slice(&translated).unwrap();
+                assert_eq!(
+                    translated["input"][0]["content"][0]["type"],
+                    "input_image",
                     "provider {} model {slug}",
                     provider.as_str()
                 );

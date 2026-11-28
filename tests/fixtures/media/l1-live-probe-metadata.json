@@ -1,0 +1,158 @@
+{
+  "record_type": "sanitized_live_probe_metadata",
+  "captured_on": "2026-11-27",
+  "retained_material": "status, content shape, and byte counts only; no request or response bodies",
+  "probes": [
+    {
+      "case": "translated_chat_input_audio",
+      "probe_method": "proxied_route",
+      "request_shape": { "content_part_type": "input_audio" },
+      "http_status": 400,
+      "content_type": "application/json",
+      "response_bytes": 117,
+      "error_type": "invalid_request_error",
+      "error_code": "audio_input_unavailable",
+      "classification": "upstream_gating_not_local_content_rejection"
+    },
+    {
+      "case": "translated_chat_multiple_text_parts",
+      "probe_method": "proxied_route",
+      "request_shape": { "text_part_count": 2 },
+      "http_status": 200,
+      "content_type": null,
+      "response_bytes": 299,
+      "response_content_shape": "string",
+      "finish_reason": "stop"
+    },
+    {
+      "case": "chat_modalities_text_only",
+      "probe_method": "proxied_route",
+      "request_shape": { "field": "modalities", "values": ["text"] },
+      "http_status": 400,
+      "response_bytes": 100,
+      "error_type": "invalid_request_error",
+      "error_code": null
+    },
+    {
+      "case": "chat_modalities_text_and_image",
+      "probe_method": "proxied_route",
+      "request_shape": { "field": "modalities", "values": ["text", "image"] },
+      "http_status": 400,
+      "response_bytes": 100,
+      "error_type": "invalid_request_error",
+      "error_code": null
+    },
+    {
+      "case": "chat_audio_output_configuration",
+      "probe_method": "proxied_route",
+      "request_shape": { "field": "audio", "value_shape": "object" },
+      "http_status": 400,
+      "response_bytes": 95,
+      "error_type": "invalid_request_error",
+      "error_code": null
+    },
+    {
+      "case": "disabled_media_routes",
+      "probe_method": "proxied_route",
+      "measured": "proxy_route_enablement",
+      "provider_signal": false,
+      "upstream_contacted": false,
+      "classification": "historical_proxy_state_not_a_provider_measurement",
+      "candidates": [
+        { "provider": "xai", "http_status": 404, "enabled": false },
+        { "provider": "openai", "http_status": 404, "enabled": false }
+      ]
+    }
+  ],
+  "provider_media_probes": [
+    {
+      "provider": "xai",
+      "candidate_path": "/v1/images/generations",
+      "probe_method": "cli_direct",
+      "request_model": "grok-imagine-image-2.0",
+      "auth_mode": "api",
+      "upstream_origin": "https://api.x.ai",
+      "http_status": 200,
+      "content_type": "application/json",
+      "response_bytes": 179,
+      "content_type_accepted": true,
+      "upstream_error_type": null,
+      "upstream_error_code": null,
+      "signal_source": "provider",
+      "measured": "provider_media_endpoint",
+      "provider_signal": true,
+      "upstream_contacted": true,
+      "captured_on": "2026-11-28",
+      "request_shape": {
+        "value_shape": "documented_model_and_prompt"
+      },
+      "classification": "provider_support_confirmed_for_this_model_on_this_origin"
+    },
+    {
+      "provider": "xai",
+      "candidate_path": "/v1/images/generations",
+      "probe_method": "cli_direct",
+      "request_model": "grok-imagine-image-2.0",
+      "auth_mode": "api",
+      "upstream_origin": "https://api.x.ai",
+      "http_status": 400,
+      "content_type": "application/json",
+      "response_bytes": 53,
+      "content_type_accepted": null,
+      "upstream_error_type": null,
+      "upstream_error_code": "400",
+      "signal_source": "provider",
+      "measured": "provider_media_endpoint",
+      "provider_signal": true,
+      "upstream_contacted": true,
+      "captured_on": "2026-11-28",
+      "request_shape": {
+        "value_shape": "default_probe_body_with_size"
+      },
+      "classification": "request_shape_rejection_not_a_model_verdict"
+    },
+    {
+      "provider": "xai",
+      "candidate_path": "/v1/images/generations",
+      "probe_method": "cli_direct",
+      "request_model": "not-a-real-model-xyz",
+      "auth_mode": "api",
+      "upstream_origin": "https://api.x.ai",
+      "http_status": 400,
+      "content_type": "application/json",
+      "response_bytes": 53,
+      "content_type_accepted": null,
+      "upstream_error_type": null,
+      "upstream_error_code": "400",
+      "signal_source": "provider",
+      "measured": "provider_media_endpoint",
+      "provider_signal": true,
+      "upstream_contacted": true,
+      "captured_on": "2026-11-28",
+      "request_shape": {
+        "value_shape": "default_probe_body_with_size"
+      },
+      "classification": "control_same_metadata_as_a_valid_model_so_not_model_specific"
+    },
+    {
+      "provider": "openai",
+      "candidate_path": "/v1/images/generations",
+      "probe_method": "cli_direct",
+      "request_model": "gpt-image-2.5-sunburst",
+      "auth_mode": null,
+      "upstream_origin": "https://api.openai.com",
+      "http_status": 401,
+      "content_type": "text/plain",
+      "response_bytes": 239,
+      "content_type_accepted": null,
+      "upstream_error_type": "rejected_by_hardened_oauth_boundary",
+      "upstream_error_code": "hardened_oauth_rule_missing",
+      "signal_source": "provider",
+      "measured": "provider_media_endpoint",
+      "provider_signal": true,
+      "upstream_contacted": true,
+      "captured_on": "2026-11-28",
+      "classification": "auth_custody_refusal_endpoint_support_unmeasured"
+    }
+  ]
+}

@@ -105,8 +105,25 @@ pub fn aggregate_responses(body: impl Read) -> Result<Aggregated, String> {
     Ok(outcome)
 }
 
+/// The status and kind a non-null upstream error object maps to.
+///
+/// Shared by the aggregated-stream and plain-body paths in `chat.rs` so the
+/// two paths cannot drift: one condition, one mapping.
+///
+/// The mapping mirrors the subscription-sharing codes the aggregated path
+/// already used; anything else is a 502 server error.
+pub(crate) fn status_for_code(code: Option<&str>) -> (u16, &'static str) {
+    match code {
+        Some("subscription_sharing_usage_limit_exceeded") => (429, "rate_limit_error"),
+        Some("subscription_sharing_user_not_eligible") => (403, "permission_error"),
+        Some("subscription_sharing_usage_unavailable") => (503, "server_error"),
+        Some("subscription_sharing_invalid_user") => (401, "invalid_request_error"),
+        _ => (502, "server_error"),
+    }
+}
+
 /// Classify a body that arrived as one JSON object rather than as a stream.
-fn classify_plain(value: &Value) -> Aggregated {
+pub(crate) fn classify_plain(value: &Value) -> Aggregated {
     // The Responses object always carries an `error` key, and it is `null` on
     // success. A key that is merely *present* is not a failure.
     let Some(error) = value.get("error").filter(|error| !error.is_null()) else {

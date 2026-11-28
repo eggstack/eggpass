@@ -39,22 +39,46 @@ endpoint, not only on the model.
 - **x.ai, both endpoints.** The request body is forwarded byte for byte, so
   text, `image_url`, `input_audio`, and file parts reach x.ai exactly as the
   client sent them. The answer is returned unchanged.
-- **ChatGPT, `/v1/responses`.** The request and the answer are forwarded
-  verbatim. `input_image` parts and the `image_generation` tool already work
-  on this path.
+- **ChatGPT, `/v1/responses`.** This uses the native Responses shape without
+  Chat Completions translation. The provider request policy still applies
+  (see the exact stripped-field list below). `input_image` parts and the
+  `image_generation` tool already work on this path.
 - **ChatGPT, `/v1/chat/completions`.** The request is translated. Text,
   `image_url` (including `detail`), `input_audio`, and file parts are mapped
-  to their Responses equivalents. A refusal and any other non-text content
-  part is returned in `content` as a part array; a text-only answer keeps the
-  string form. A part, request field, or tool with no faithful equivalent is
-  refused with a named `400` before the upstream is called — it is never
-  dropped. Image or audio generation is not expressible over Chat Completions
-  and must use `/v1/responses`.
+  to their Responses equivalents. A refusal is returned in `content` as a
+  part array; a text-only answer keeps the string form. If the translator
+  cannot represent a request part, field, or tool, it returns a named `400`
+  before the upstream is called. A Responses output item or part that cannot
+  be represented is returned as `unmappable_output_item`, not silently
+  dropped. `modalities:["text"]` is omitted as a default no-op. Image/audio
+  output requested through `modalities`, Chat `audio` configuration, or
+  generation tools is refused by name with `image_requires_responses` or
+  `audio_requires_responses` as applicable; use `/v1/responses` instead.
+
+ChatGPT's provider policy removes exactly these top-level request fields
+before forwarding, because the live route rejects them if present. The source
+comment describes this as 'provider policy from the live route, not an
+omission; passing these through makes the upstream reject the whole request.'
+This is not a general rule for unsupported inputs: other parameters are
+mapped where supported, and fields with no known mapping are rejected by
+name rather than silently stripped. The list is defined in
+[the provider spec](../src/provider/openai.rs) and covered by
+[the `unsupported_fields_are_named_and_provider_rejected_fields_stay_stripped` regression test](../src/server/translate.rs).
+
+<!-- REJECTED_FIELDS:START -->
+`background`, `conversation`, `max_tool_calls`, `metadata`, `moderation`, `multi_agent`, `prompt`, `prompt_cache_retention`, `safety_identifier`, `temperature`, `top_logprobs`, `top_p`, `truncation`, `user`
+<!-- REJECTED_FIELDS:END -->
 
 Native media endpoints, such as image generation, are declared per provider in
-the provider spec. A path is routed only after a live probe confirms the
-subscription serves it; until then it answers `404`, the same as any other
-unknown endpoint.
+the provider spec. A path is routed only after `eggpass probe media` records a
+`2xx` answer with an accepted content type from that provider. x.ai's
+`POST /v1/images/generations` meets that bar: `https://api.x.ai` answered
+`200 application/json` for `grok-imagine-image-2.0` on 2026-11-28. ChatGPT's
+candidate does not, because a ChatGPT subscription token is refused with `401`
+at the OAuth boundary, so that endpoint was never exercised and its route stays
+`404`, the same as any other unknown endpoint. A request through the proxy
+cannot make that measurement, because an undeclared path is refused before any
+upstream call is made.
 
 ## Sign-in and credentials
 

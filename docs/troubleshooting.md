@@ -53,21 +53,33 @@ provider may omit models that are unavailable or filtered during normalization.
 **A reasoning level is rejected:** Use a level listed for that model. Providers
 can reject levels they do not support.
 
-**`unsupported_content_part`:** The request carries a content part the
-translated path cannot express. Use `text`, `image_url`, `input_audio`, or a
-file part with `file_id` or `filename` and `file_data`; a non-text part in a
-`system` message or a non-text `tool` output is refused by design. A part type
-this proxy does not translate can still be sent to `POST /v1/responses`, which
-is forwarded verbatim.
+**`unsupported_content_part`:** A content part or its position cannot be
+carried by the ChatGPT Chat Completions translator. Use `text`, `image_url`,
+`input_audio`, or a file part with `file_id` or `filename` and `file_data`; a
+non-text part in a `system` message or a non-text `tool` output is refused
+with a named `400`. This is separate from the ChatGPT provider-policy fields
+that are stripped before forwarding (listed in
+[how it works](how-it-works.md#content-shapes)). A native `POST /v1/responses`
+avoids Chat Completions projection, but the provider request policy still
+applies.
 
-**`unsupported_parameter`:** The named Chat Completions field has no Responses
-equivalent. `stop`, `seed`, `n` greater than 1, penalty fields with a non-zero
-value, `logit_bias`, and `logprobs` are examples. Remove the field, or send a
-native Responses request.
+**`unsupported_parameter`:** On translated ChatGPT Chat Completions requests,
+the named field has no supported Responses mapping or has an unsupported
+value. Examples include `stop`, `seed`, `logit_bias`, `prediction`,
+`web_search_options`, `function_call`, `functions`, `n` other than 1,
+`logprobs: true`, non-zero penalty fields, and `stream_options` keys other
+than `include_usage`; unknown fields with no mapping are also refused by
+name. Remove or correct the field, or use native Responses where appropriate.
+The provider-policy list is different: those fields are stripped, not refused
+(see [how it works](how-it-works.md#content-shapes)).
 
-**`image_requires_responses` or `audio_requires_responses`:** An image or audio
-generation tool was requested over Chat Completions, whose answer shape cannot
-carry the generated media. Call `POST /v1/responses` instead.
+**`image_requires_responses` or `audio_requires_responses`:** These named
+translation refusals cover output modalities and tools, not only generation
+tools. An image modality or image-generation tool gets
+`image_requires_responses`; an audio modality, Chat `audio` output config, or
+audio tool gets `audio_requires_responses`. Chat Completions cannot carry these
+outputs, so use `POST /v1/responses`. `modalities:["text"]` is omitted as a
+default no-op. These are not provider-policy strips.
 
 **`missing_model`:** The body must be a JSON object with a `model` string. A
 non-JSON or model-less body is no longer forwarded to the default provider.
@@ -78,11 +90,15 @@ setting within its documented range if the request is legitimate.
 
 **`unexpected_media_content_type`:** A native media endpoint answered with a
 content type its provider spec does not list. The response is refused rather
-than labelled wrongly; check that the endpoint and the probe result match.
+than labelled wrongly; check that the endpoint and the recorded `eggpass probe media` result agree on the model, the origin, and the content type.
 
-**`unmappable_output_item`:** The upstream returned an item, such as a
-generated image or audio, that the Chat Completions shape cannot express. Retry
-the request against `POST /v1/responses`.
+**`unmappable_output_item`:** The upstream Responses answer contains an output
+item, content part, or annotation that Chat Completions cannot express (for
+example, generated media). A non-streaming call returns HTTP 502 with this
+code. In a stream, the named terminal error chunk is emitted only if no answer
+content has yet been emitted. Once content, a tool call, or a refusal has been
+emitted, existing suppression semantics preserve the stream's normal terminal
+chunk instead. Retry the request against `POST /v1/responses`.
 
 **An agent does not run a tool:** Check that the response contains
 `message.tool_calls` and that the client handles OpenAI Chat Completions tool

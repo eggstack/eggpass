@@ -1,6 +1,6 @@
 # Non-Text Content Proxying — Implementation Plan
 
-**Status:** Implemented and verified offline. Stages 1–5 and 7–9 are implemented; Stage 6's forwarding machinery is implemented with every candidate left disabled. Stage 0 live capture and the Stage 6 live probe have not run, so the documented wire shapes and each candidate's subscription access remain unverified. No commit, push, merge, or release was performed.
+**Status:** Implemented and verified. Stages 1–5 and 7–9 are implemented; Stage 6 forwarding machinery exists and one media route is enabled. The full Stage 0 capture set is incomplete: the refusal item is closed by a documented-schema waiver, with the wire shape pinned by `tests/fixtures/media/responses-refusal.json` and `responses-stream-refusal.txt` and live provider behaviour not captured. Later corrective L1 probes covered Chat `input_audio`/multipart text and C3 modalities/audio. A local proxy check returned 404 with `ENABLED=no` for both media candidates, which measures proxy enablement only: a candidate that no spec declares is refused before any upstream call, so the check cannot report provider support. That check was superseded on 2026-11-28 by `eggpass probe media`, which contacts each provider directly: x.ai answered `200 application/json` for `grok-imagine-image-2.0` on `https://api.x.ai`, so `POST /v1/images/generations` is enabled there; ChatGPT answered `401` at the OAuth boundary, so its candidate remains disabled and its support unmeasured. `plans/non-text-content-proxying-deferred-closure-implementation.md` records both probes. No commit, push, merge, or release was performed.
 
 **Basis:** Read-only audit of the current `fix/pypi-classifiers-0.1.1` tree at `3795089`, covering routing, the chat handler, the two translation directions, stream aggregation, the upstream client, and both provider specs.
 
@@ -102,7 +102,7 @@ Output items:
 - An `image_generation_call` or audio item with no Chat equivalent returns `502` with a named code and the Responses id, so a client can retry natively.
 - The Stage 2 request-time rejection means this branch should be unreachable for well-formed traffic; it exists so that the impossible case fails loudly rather than as `""`.
 
-**Exit:** a text-only answer is byte-shape identical to today; a refusal survives; unmappable output is an error and never an empty string.
+**Exit:** string content and single-part text arrays remain byte-shape identical to today; multi-part text arrays emit one Responses text part per input part to preserve structure. A refusal survives; unmappable output is an error and never an empty string.
 
 ### Stage 4 — Streaming translation
 
@@ -126,9 +126,9 @@ Output items:
 - The router matches an enabled path exactly and dispatches to a new `src/server/media.rs`. It forwards verbatim through `send_with_auth`, holds an upstream slot for the life of the response, applies the configured timeouts, and returns the upstream body with its own `Content-Type`. It must not use `sse::stream`, which forces `text/event-stream` (`sse.rs`).
 - Non-2xx answers reuse `upstream_error` so status, type, and code are preserved.
 - Candidate entries, each enabled only after a probe: xAI `POST /v1/images/generations`, OpenAI `POST /v1/images/generations`. Audio, files, embeddings, and moderation stay out of scope until separately probed.
-- Add `scripts/probe-media-endpoints.sh`: it runs the smallest valid request per candidate against a temporary `EGGPASS_HOME`, and records status and content type without printing any credential. A candidate that is not 2xx stays disabled, and the route remains a `404`.
+- Add `scripts/probe-media-endpoints.sh`: it sends the smallest valid request per candidate through a running daemon with a temporary EggPass client key, and records status and content type without printing any credential. It is a post-enablement smoke test, not the enablement gate: a candidate that no spec declares is refused with the proxy's `404` before any upstream call, so its output is proxy state. A temporary `EGGPASS_HOME` is not an alternative, because a relocated home holds no credentials and `src/paths.rs:150-162` deliberately refuses to import the Grok CLI credential there. A candidate that is not 2xx stays disabled, and the route remains a `404`.
 
-**Exit:** enabled routes forward byte-exactly and stream binary bodies with the right content type; disabled candidates still answer `404`; probe results are recorded in this plan.
+**Exit:** enabled routes forward byte-exactly and stream binary bodies with the right content type; disabled candidates still answer `404`; probe results are recorded in this plan, and each recorded result names the status, the origin that answered, the model that was sent, and the content type.
 
 ### Stage 7 — Limits and diagnostics
 
@@ -166,18 +166,18 @@ Output items:
 | G7 | A catalogue/translator invariant test accepts an `image_url` part for every advertised image model on every provider spec. | `translate.rs` tests |
 | G8 | `MediaPath` is declared per provider; an enabled path is forwarded verbatim with the upstream's status, headers, and body, and its content type is checked against the spec. Dispatch runs only in the `NotFound` arm, so an undeclared path keeps the unchanged `404`. | `provider/mod.rs`; `server/media.rs`; `server/mod.rs` |
 | G9 | `server.max_body_bytes` defaults to 32 MiB and clamps to 1–256 MiB. The `413` names the limit and the inline-media cause. | `config.rs`; `server/http.rs` |
-| G10 | 473 tests pass, including documented-shape fixtures, HTTP-level byte-identity checks for both provider shapes, refusal projection, and the media route cases. | `server/tests.rs`; `tests/fixtures/media/` |
+| G10 | 473 tests passed when this stage was measured, including documented-shape fixtures, HTTP-level byte-identity checks for both provider shapes, refusal projection, and the media route cases. That number is a historical stage measurement; `plans/non-text-content-proxying-deferred-closure-implementation.md` records the current total. | `server/tests.rs`; `tests/fixtures/media/` |
 
 Deviations from the letter of the plan:
 
-- **Stage 0 was not run.** No authorized live account was available. The fixtures are documented-shape, not captures, and `tests/fixtures/media/README.md` says so. The mapping is therefore tested at the proxy boundary, not against a live ChatGPT response.
+- **The full Stage 0 capture set remains incomplete, with the refusal item closed by a documented-schema waiver.** Corrective L1 probes covered translated Chat `input_audio`, multipart text, and C3 field behavior, but did not supply Stage 0's complete verified image/image-generation capture set. The refusal wire shape is confirmed against the published Responses schema — `ResponseOutputRefusal { refusal, type: "refusal" }` and `response.refusal.delta` — and pinned by `tests/fixtures/media/responses-refusal.json` and `responses-stream-refusal.txt`; live provider behaviour is not captured, and no recorded fixture is a live refusal. Media fixtures remain synthetic/documented-shape, and no raw live request or response bodies are retained.
 - **Provider-rejected fields stay stripped, not refused.** `temperature`, `top_p`, `user`, `metadata`, and the rest of `openai::REJECTED_FIELDS` are provider policy: the live route rejects them, so passing them through fails the whole request. Refusing them would break every client that sends a default tuning value, contradicting the plan's own byte-compatibility requirement. The strip is commented in `translate.rs`; no other field is dropped.
-- **No media route is enabled.** Both providers ship `media_paths: &[]`. The probe script is the manual step that would enable a candidate.
+- **One media route is enabled, and only after a direct probe.** x.ai declares `POST /v1/images/generations` on the strength of a `200 application/json` answer from `https://api.x.ai` for `grok-imagine-image-2.0` on 2026-11-28. ChatGPT's candidate still ships `media_paths: &[]`, because its probe answered `401` at the OAuth boundary and the endpoint was never exercised. `eggpass probe media` is that instrument and `plans/non-text-content-proxying-deferred-closure-implementation.md` owns it; `scripts/probe-media-endpoints.sh` measures proxy enablement only and is a post-enablement smoke test.
 - **Media forwarding is POST-only.** A declared non-POST method answers `405` rather than being sent as POST.
 
 ## Acceptance checklist
 
-Offline-verified with `cargo test --workspace -- --test-threads=1` (473 tests). Items that require a live account are left unchecked.
+Offline-verified with `cargo test --workspace -- --test-threads=1` (473 tests at the time of this stage; `plans/non-text-content-proxying-deferred-closure-implementation.md` records the later total). Items that require a live account are left unchecked.
 
 - [x] A Chat Completions request carrying `image_url` reaches ChatGPT as `input_image`, with URL and `detail` preserved.
 - [x] An image-only message survives translation; no message is dropped for lacking text.
@@ -186,10 +186,10 @@ Offline-verified with `cargo test --workspace -- --test-threads=1` (473 tests). 
 - [x] A refusal reaches a non-streaming Chat client as a content part, not as an empty answer.
 - [x] A refusal reaches a streaming Chat client as `delta.refusal`.
 - [x] An unmappable answer or stream fails with a named error and is never empty content.
-- [x] Text-only requests and responses are byte-compatible with the current behaviour.
+- [x] String content and single-part text arrays are byte-compatible with the current behaviour. Multi-part text arrays are deliberately emitted as distinct Responses text parts (C6), not joined with a newline.
 - [x] xAI forwarding remains byte-identical for both endpoints.
 - [x] Every model advertised with `image` is accepted by the translator for that provider.
-- [ ] Each enabled media route is probe-confirmed; unconfirmed routes answer `404` and no route forces `text/event-stream` on a binary body. No route is enabled yet, and no live probe has run.
+- [x] Each enabled media route is backed by a provider-side probe result naming the HTTP status, the origin that answered, the model and date sent, and the content type; until such a result exists the candidate stays `404`. No route forces `text/event-stream` on a binary body. One route is enabled: x.ai's `POST /v1/images/generations`, on a `200 application/json` answer from `https://api.x.ai` for `grok-imagine-image-2.0` on 2026-11-28. The earlier L1 `404`/`ENABLED=no` rows are proxy-enablement metadata, not evidence about either provider, and ChatGPT's candidate is still a `404` because its `401` answers a custody question.
 - [x] The `413` and `missing_model` diagnostics are specific and tested.
 - [x] No credential, token, prompt, or real user media appears in fixtures, logs, or test output.
 
@@ -201,10 +201,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=1
 cargo build --locked --release
 git diff --check
-sh scripts/probe-media-endpoints.sh   # Stage 6 only; requires a signed-in account
+eggpass probe media --provider xai --model <slug> --json   # Stage 6: measures the provider; signed-in account, daemon stopped
+sh scripts/probe-media-endpoints.sh   # post-enablement smoke test; before enablement its output is proxy state only
 ```
 
-The probe script is the only step that needs live credentials. Every other check runs offline against fixtures and a stub upstream.
+`eggpass probe media` is the only step that needs a live credential. The smoke test needs a running daemon and a client key, and it cannot answer the Stage 6 question while the candidate is disabled. Every other check runs offline against fixtures and a stub upstream.
 
 ## Risks and rollback
 

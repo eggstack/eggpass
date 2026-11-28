@@ -155,6 +155,14 @@ impl UpstreamClient {
         }
     }
 
+    /// The origin requests are actually sent to.
+    ///
+    /// A report names this rather than the configured value, so a recorded
+    /// result says which origin answered.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     /// Send a request to the upstream.
     pub fn send(
         &self,

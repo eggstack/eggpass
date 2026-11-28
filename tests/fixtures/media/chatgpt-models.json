@@ -1,5 +1,7 @@
 {
   "models": [
-    { "slug": "fixture-image-model", "input_modalities": ["text", "image"] }
+    { "slug": "fixture-image-model", "input_modalities": ["text", "image"] },
+    { "slug": "fixture-image-model-plus", "input_modalities": ["text", "image"] },
+    { "slug": "fixture-vision-model", "input_modalities": ["text", "image"] }
   ]
 }

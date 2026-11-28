@@ -221,18 +221,11 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
                 Response::bytes(200, headers, bytes)
             }
             Aggregated::Failed { code, message } => {
-                let (status, kind) = match code.as_deref() {
-                    Some("subscription_sharing_usage_limit_exceeded") => (429, "rate_limit_error"),
-                    Some("subscription_sharing_user_not_eligible") => (403, "permission_error"),
-                    Some("subscription_sharing_usage_unavailable") => (503, "server_error"),
-                    Some("subscription_sharing_invalid_user") => (401, "invalid_request_error"),
-                    _ => (502, "server_error"),
-                };
                 // The upstream answered 200 and reported the failure in the
-                // stream. The proxy answers the client with the status the
-                // code stands for, and that is the code that is remembered.
-                context.record_inference(provider_id, status);
-                openai_error(status, &message, kind)
+                // stream. The plain-body path uses the same mapper below.
+                let failure = upstream_failure(code.as_deref(), &message);
+                context.record_inference(provider_id, failure.status);
+                failure
             }
             Aggregated::Incomplete => {
                 context.record_inference(provider_id, 502);
@@ -260,6 +253,28 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
     };
     context.release_upstream_slot();
 
+    // A successful HTTP status can still carry a Responses error object.
+    // Classify it before translation so the plain-body path preserves the
+    // same message, code, and status mapping as the aggregated stream path.
+    //
+    // `!native` is load-bearing: a native provider speaks the client's shape,
+    // so its 200 body is forwarded byte for byte and reclassifying it would
+    // rewrite a body the client's provider understands. In the shipped
+    // configuration this intercept is latent for ChatGPT, whose spec forces
+    // streaming (`src/provider/openai.rs`): a non-streaming client's 200 body
+    // is collapsed by `aggregate_responses`, whose JSON fallback already
+    // classifies an error object. The intercept is defensive parity for any
+    // future non-forced-stream, non-native provider; the gate is pinned by
+    // `a_native_provider_error_body_is_forwarded_byte_for_byte`.
+    if !native
+        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        && let Aggregated::Failed { code, message } = aggregator::classify_plain(&value)
+    {
+        let failure = upstream_failure(code.as_deref(), &message);
+        context.record_inference(provider_id, failure.status);
+        return failure;
+    }
+
     let bytes = if native {
         bytes
     } else {
@@ -281,6 +296,15 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
     // translation failure is recorded as the failure it is.
     context.record_inference(provider_id, status);
     Response::bytes(status, headers, bytes)
+}
+
+/// Map an upstream Responses error code to a client error response.
+///
+/// This is shared by the plain-body and aggregated-stream paths so message,
+/// code, and status cannot drift between them.
+fn upstream_failure(code: Option<&str>, message: &str) -> Response {
+    let (status, kind) = aggregator::status_for_code(code);
+    openai_error_with_code(status, message, kind, code)
 }
 
 /// The upstream's error, in the OpenAI error shape.

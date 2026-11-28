@@ -164,6 +164,7 @@ fn dispatch(context: &Context) -> Result<(), CommandError> {
         Command::Refresh { provider } => commands::refresh::refresh(context, *provider),
         Command::Status => commands::status::status(context),
         Command::Usage { provider, json } => commands::usage::usage(context, *provider, *json),
+        Command::Probe { action } => commands::probe::probe(context, action),
         Command::Run { foreground } => commands::run::run(context, *foreground),
         Command::Stop => commands::run::stop(context),
         Command::Restart => commands::run::restart(context),

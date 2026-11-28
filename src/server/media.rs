@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::provider::MediaPath;
+use crate::provider::{MediaPath, content_type_matches};
 use crate::upstream::{self, Method, UpstreamError};
 
 use super::{
@@ -126,7 +126,7 @@ pub fn handle(request: &Request, context: &ServerContext) -> Option<Response> {
     }
 
     let content_type = response.header("Content-Type").map(str::to_string);
-    if !valid_content_type(route.response_types, content_type.as_deref()) {
+    if !content_type_matches(route.response_types, content_type.as_deref()) {
         context.release_upstream_slot();
         context.record_inference(provider_id, 502);
         let arrived = content_type.as_deref().unwrap_or("missing");
@@ -178,21 +178,6 @@ fn match_media_path<'a>(media_paths: &'a [MediaPath], path: &str, method: &str) 
     }
 }
 
-/// Check the upstream's media type, ignoring optional parameters such as charset.
-fn valid_content_type(response_types: &[&str], content_type: Option<&str>) -> bool {
-    let Some(content_type) = content_type else {
-        return false;
-    };
-    if response_types.is_empty() {
-        return true;
-    }
-
-    let media_type = content_type.split(';').next().unwrap_or_default().trim();
-    response_types
-        .iter()
-        .any(|expected| media_type.eq_ignore_ascii_case(expected))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,16 +206,19 @@ mod tests {
 
     #[test]
     fn content_type_allowlist_checks_the_type_before_parameters() {
-        assert!(valid_content_type(
+        // The route and the out-of-band probe share this rule; a route that
+        // accepted a type the probe called a mismatch would make a recorded
+        // result meaningless.
+        assert!(content_type_matches(
             &["application/json"],
             Some("application/json; charset=utf-8"),
         ));
-        assert!(!valid_content_type(
+        assert!(!content_type_matches(
             &["application/json"],
             Some("image/png"),
         ));
-        assert!(!valid_content_type(&["application/json"], None));
-        assert!(valid_content_type(&[], Some("image/png")));
-        assert!(!valid_content_type(&[], None));
+        assert!(!content_type_matches(&["application/json"], None));
+        assert!(content_type_matches(&[], Some("image/png")));
+        assert!(!content_type_matches(&[], None));
     }
 }

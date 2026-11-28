@@ -7,6 +7,7 @@
 //! against the spec rather than against a particular provider, so adding a
 //! third provider is a matter of writing one more spec.
 
+pub mod media_probe;
 pub mod openai;
 pub mod usage;
 pub mod xai;
@@ -110,6 +111,25 @@ pub struct MediaPath {
     /// so it is refused rather than streamed to the client under a wrong
     /// `Content-Type`.
     pub response_types: &'static [&'static str],
+}
+
+/// Whether a response content type is one a media route declared.
+///
+/// A media route and the out-of-band probe have to judge an answer by the same
+/// rule, or a probe result would not predict what the route does with the same
+/// answer. Optional parameters such as `charset` are ignored.
+pub fn content_type_matches(response_types: &[&str], content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else {
+        return false;
+    };
+    if response_types.is_empty() {
+        return true;
+    }
+
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    response_types
+        .iter()
+        .any(|expected| media_type.eq_ignore_ascii_case(expected))
 }
 
 /// What a provider demands of a request body.

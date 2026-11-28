@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::provider::ProviderId;
+use crate::provider::{ProviderId, media_probe};
 
 /// The subcommand the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,11 @@ pub enum Command {
         provider: Option<ProviderId>,
         /// Print the report as JSON.
         json: bool,
+    },
+    /// Measure a provider endpoint outside the proxy.
+    Probe {
+        /// What to measure.
+        action: ProbeAction,
     },
     /// Start the server as a background daemon.
     Run {
@@ -79,6 +84,24 @@ pub enum Command {
     Eggpool {
         /// What to do with the EggPool connection.
         action: EggpoolAction,
+    },
+}
+
+/// What `eggpass probe` was asked to measure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeAction {
+    /// Ask a provider directly whether it serves a media endpoint.
+    Media {
+        /// The provider to ask.
+        provider: ProviderId,
+        /// The model slug to send.
+        model: String,
+        /// An explicit candidate path, when one was given.
+        path: Option<String>,
+        /// A file holding the JSON request body, when one was given.
+        body: Option<PathBuf>,
+        /// Print the report as JSON.
+        json: bool,
     },
 }
 
@@ -338,6 +361,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, Us
             }
             Command::Usage { provider, json }
         }
+        "probe" => {
+            let action = parse_probe_action(&rest, provider)?;
+            Command::Probe { action }
+        }
         "run" => {
             let mut foreground = false;
             for arg in &rest {
@@ -554,6 +581,93 @@ fn parse_key_action(rest: &[String]) -> Result<KeyAction, UsageError> {
     }
 }
 
+/// Parse the arguments of `eggpass probe`.
+fn parse_probe_action(
+    rest: &[String],
+    provider: Option<ProviderId>,
+) -> Result<ProbeAction, UsageError> {
+    let Some(first) = rest.first() else {
+        return Err(UsageError {
+            message: "`eggpass probe` needs an action (expected \"media\")".to_string(),
+        });
+    };
+
+    match first.as_str() {
+        "media" => {
+            let mut model: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut body: Option<PathBuf> = None;
+            let mut json = false;
+            let mut index = 1usize;
+
+            while index < rest.len() {
+                let arg = rest[index].as_str();
+                match arg {
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ if arg == "--model" || arg.starts_with("--model=") => {
+                        let value = option_value(rest, &mut index, "--model", arg)?;
+                        model = Some(value.to_string());
+                    }
+                    _ if arg == "--path" || arg.starts_with("--path=") => {
+                        let value = option_value(rest, &mut index, "--path", arg)?;
+                        path = Some(value.to_string());
+                    }
+                    _ if arg == "--body" || arg.starts_with("--body=") => {
+                        let value = option_value(rest, &mut index, "--body", arg)?;
+                        body = Some(PathBuf::from(value));
+                    }
+                    other => {
+                        return Err(UsageError {
+                            message: format!("unknown option `{other}` for `eggpass probe media`"),
+                        });
+                    }
+                }
+            }
+
+            // Without a provider there is no origin to measure and no
+            // credential to measure it with, so this is a usage error rather
+            // than a guess at a default.
+            let Some(provider) = provider else {
+                return Err(UsageError {
+                    message: "`eggpass probe media` requires `--provider` (xai or openai); \
+                              the origin and the credential differ per provider"
+                        .to_string(),
+                });
+            };
+            let Some(model) = model else {
+                return Err(UsageError {
+                    message: "`eggpass probe media` requires `--model`; there is no default, \
+                              because a retired slug measures the wrong model — take it from \
+                              the provider's current documentation"
+                        .to_string(),
+                });
+            };
+            if !media_probe::valid_model_slug(&model) {
+                return Err(UsageError {
+                    message: format!(
+                        "the model slug `{model}` may contain only letters, digits, dot, \
+                         underscore, and hyphen"
+                    ),
+                });
+            }
+
+            Ok(ProbeAction::Media {
+                provider,
+                model,
+                path,
+                body,
+                json,
+            })
+        }
+        other => Err(UsageError {
+            message: format!("unknown action `{other}` for `eggpass probe` (expected \"media\")"),
+        }),
+    }
+}
+
 /// Parse the arguments of `eggpass eggpool`.
 fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
     let mut revoke = false;
@@ -583,7 +697,7 @@ fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
                         message: "`--control` may only be specified once".to_string(),
                     });
                 }
-                let value = eggpool_option_value(rest, &mut index, "--control", arg)?;
+                let value = option_value(rest, &mut index, "--control", arg)?;
                 control = Some(parse_eggpool_control(value)?);
             }
             _ if arg == "--server-name" || arg.starts_with("--server-name=") => {
@@ -593,7 +707,7 @@ fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
                         message: "`--server-name` may only be specified once".to_string(),
                     });
                 }
-                let value = eggpool_option_value(rest, &mut index, "--server-name", arg)?;
+                let value = option_value(rest, &mut index, "--server-name", arg)?;
                 server_name = Some(value.to_string());
             }
             _ if arg == "--ca" || arg.starts_with("--ca=") => {
@@ -603,7 +717,7 @@ fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
                         message: "`--ca` may only be specified once".to_string(),
                     });
                 }
-                let value = eggpool_option_value(rest, &mut index, "--ca", arg)?;
+                let value = option_value(rest, &mut index, "--ca", arg)?;
                 ca = Some(PathBuf::from(value));
             }
             _ if arg == "--label" || arg.starts_with("--label=") => {
@@ -613,7 +727,7 @@ fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
                         message: "`--label` may only be specified once".to_string(),
                     });
                 }
-                let value = eggpool_option_value(rest, &mut index, "--label", arg)?;
+                let value = option_value(rest, &mut index, "--label", arg)?;
                 label = Some(value.to_string());
             }
             _ if arg.starts_with('-') => {
@@ -664,8 +778,8 @@ fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
     })
 }
 
-/// Read a required EggPool option value in either `--option VALUE` or `--option=VALUE` form.
-fn eggpool_option_value<'a>(
+/// Read a required option value in either `--option VALUE` or `--option=VALUE` form.
+fn option_value<'a>(
     rest: &'a [String],
     index: &mut usize,
     option: &str,
@@ -759,7 +873,9 @@ pub fn global_help() -> String {
              edit        Open the config file in your editor\n    \
              croncheck   Start the daemon only if it is not already running\n    \
              update      Update to the latest released version\n    \
-             key         Issue, list and revoke the keys clients use\n             eggpool     Configure or revoke an EggPool connection\n\
+             key         Issue, list and revoke the keys clients use\n    \
+             eggpool     Configure or revoke an EggPool connection\n    \
+             probe       Measure a provider media endpoint directly\n\
          \n\
          OPTIONS:\n    \
              --config <path>     Use a different config file\n    \
@@ -837,6 +953,18 @@ pub fn command_help(name: &str) -> String {
             --ca PATH            CA certificate bundle to trust\n\
             --label NAME         Optional connection label\n\
             --revoke             Revoke the configured EggPool connection\n"
+            .to_string(),
+        "probe" => "eggpass probe media --provider ID --model SLUG [--path PATH] [--body FILE] [--json]\n\n\
+            Ask a provider directly whether it serves a media candidate, outside\n\
+            the proxy. The report records the status, content type, byte count,\n\
+            and any error type and code; the response body is never printed or\n\
+            stored. Run it with the daemon stopped, so two processes never\n\
+            refresh one token.\n\n\
+            --provider ID   xai or openai\n\
+            --model SLUG    the model to send; there is no default\n\
+            --path PATH     an explicit candidate path, which must match\n\
+            --body FILE     a JSON request body instead of the default\n\
+            --json          print the report as JSON\n"
             .to_string(),
         other => format!("unknown command `{other}`\n"),
     }
@@ -1205,6 +1333,104 @@ mod tests {
         assert!(text.contains("--json"), "{text}");
     }
 
+    #[test]
+    fn probe_media_is_parsed() {
+        let ParseOutcome::Run(cli) = parse_args(&[
+            "probe",
+            "media",
+            "--provider",
+            "xai",
+            "--model",
+            "grok-imagine-image-2.0",
+            "--json",
+        ])
+        .unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Probe {
+                action: ProbeAction::Media {
+                    provider: ProviderId::Xai,
+                    model: "grok-imagine-image-2.0".to_string(),
+                    path: None,
+                    body: None,
+                    json: true,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn probe_media_takes_a_path_and_a_body() {
+        let ParseOutcome::Run(cli) = parse_args(&[
+            "probe",
+            "media",
+            "--provider=openai",
+            "--model=gpt-image-2.5-sunburst",
+            "--path",
+            "/v1/images/generations",
+            "--body",
+            "/tmp/body.json",
+        ])
+        .unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Probe {
+                action: ProbeAction::Media {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-image-2.5-sunburst".to_string(),
+                    path: Some("/v1/images/generations".to_string()),
+                    body: Some(PathBuf::from("/tmp/body.json")),
+                    json: false,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn probe_media_requires_a_provider_and_a_model() {
+        assert!(parse_args(&["probe", "media", "--model", "a-model"]).is_err());
+        assert!(parse_args(&["probe", "media", "--provider", "xai"]).is_err());
+        assert!(parse_args(&["probe"]).is_err());
+        assert!(
+            parse_args(&["probe", "audio", "--provider", "xai", "--model", "a-model"]).is_err()
+        );
+        assert!(
+            parse_args(&[
+                "probe",
+                "media",
+                "--provider",
+                "xai",
+                "--model",
+                "m",
+                "--nope"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn probe_media_rejects_a_model_slug_that_is_not_a_slug() {
+        for model in ["grok 2", "grok\"2", "grok;2", ""] {
+            assert!(
+                parse_args(&["probe", "media", "--provider", "xai", "--model", model]).is_err(),
+                "accepted {model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_command_has_its_own_help() {
+        assert!(global_help().contains("probe       Measure a provider media endpoint directly"));
+        let ParseOutcome::Help(text) = parse_args(&["probe", "--help"]).unwrap() else {
+            panic!("expected help")
+        };
+        assert!(text.contains("--model SLUG"), "{text}");
+        assert!(text.contains("--json"), "{text}");
+    }
     #[test]
     fn eggpool_setup_and_revoke_actions_are_parsed() {
         let ParseOutcome::Run(cli) = parse_args(&[

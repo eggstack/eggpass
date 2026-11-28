@@ -87,6 +87,25 @@ A complete report is retained only in daemon memory for 600 seconds from complet
 
 On success, responses include `Cache-Control: private, no-store`, `X-Eggpass-Usage-Age` (integer seconds), and `X-Eggpass-Usage-Updated-At` (RFC 3339 UTC). `last_inference` is attached from the daemon's current in-memory state on each response. After all timeout retries fail, the last successful report is returned with `X-Eggpass-Usage-Stale: true` during a 600-second cooldown; if no successful report exists, the endpoint returns `503` with `Retry-After`. A process restart clears the snapshot and cooldown. There is no polling, disk persistence, or force-refresh operation.
 
+## `probe`
+
+```sh
+eggpass probe media --provider xai --model grok-imagine-image-2.0
+eggpass probe media --provider openai --model gpt-image-2.5-sunburst --json
+```
+
+`eggpass probe media` asks a provider directly whether its subscription serves a native media endpoint, without going through the proxy. That distance is the point: a media route that is not declared is refused with the proxy's own `404` before any upstream request, so a request through the daemon measures enablement rather than the provider. The probe sends one request on the candidate path (`POST /v1/images/generations` for both providers) using the token already stored for that provider. No client key is involved, and no response body is printed, stored, or written to a fixture.
+
+`--model` is required and has no default, because a vendor's current slug changes faster than this document; take it from the provider's own guide and record it with the result. A slug is accepted only when it is letters, digits, dots, underscores, and hyphens. `--path` is optional and must match the provider's candidate path. `--body` reads a JSON request object from a file instead of the provider's documented minimal body, and sets its `model` to `--model`, so the two cannot disagree. The default bodies differ because the two documents do: x.ai's image guide shows `model` and `prompt` and answers `400` to an OpenAI-shaped `size`.
+
+The report names the provider, the candidate path, the method the measurement came from, the request model, the xAI auth mode (`api` or `build`, and `null` for OpenAI), the origin actually contacted, the HTTP status, the content type, the response byte count, whether a `2xx` carried a content type the provider spec accepts, the response's `error.type` and `error.code` when the body is JSON, the UTC date it ran, and the source and scope of the signal. `--json` prints the same fields as one object.
+
+Read a result literally. A `2xx` with an accepted content type is provider support for that model on that origin. A `401` or `403` answers a question about credential custody, not about the path. A `404` names either the model or the path, and the record has to say which was sent. A `2xx` with an unaccepted content type is a mismatch, not a success.
+
+Stop the daemon with `eggpass stop` first. The probe shares the credential store with the daemon, and two processes refreshing one token can invalidate each other's copy. A running daemon produces a warning on stderr, not a refusal.
+
+**Exit codes:** `0` when a report was produced, whatever status the provider returned. `1` when the provider is disabled or not signed in, the model, path, or body is unusable, or the request could not be sent.
+
 ## `run`, `stop`, and `restart`
 
 ```sh

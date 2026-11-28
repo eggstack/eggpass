@@ -195,9 +195,13 @@ pub fn spec(config: &crate::config::Config) -> ProviderSpec {
         trusted_device_hosts: &[],
         catalogue: CatalogueKind::SlugArray,
         native_paths: NativePaths::ResponsesOnly,
-        // Candidate: `POST /v1/images/generations`. It is enabled only after
-        // `scripts/probe-media-endpoints.sh` confirms the subscription serves
-        // it; until then the route stays a `404`.
+        // Candidate: `POST /v1/images/generations` on `https://api.openai.com`
+        // with `gpt-image-2.5-sunburst`, probed on 2026-11-28 and left
+        // disabled: the ChatGPT subscription token was refused with `401`
+        // `rejected_by_hardened_oauth_boundary` / `hardened_oauth_rule_missing`,
+        // which answers a question about credential custody, not about the
+        // path. The endpoint was never exercised, so support is unmeasured.
+        // Re-probe with a credential the Platform API accepts before enabling.
         media_paths: &[],
     }
 }

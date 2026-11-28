@@ -18,13 +18,29 @@ Notable changes to eggpass are listed here. The format follows
   `response_format` to `text.format`, and pass Responses-native tools through.
 - Add an optional `server.max_body_bytes` setting, defaulting to 32 MiB.
 - Add probe-gated routing for native media endpoints. A route is enabled only
-  after `scripts/probe-media-endpoints.sh` confirms it, so an unprobed path
-  still answers `404`.
+  after `eggpass probe media` records a provider-side success for it, so an
+  unprobed path still answers `404`.
+- Add `eggpass probe media`, which asks a provider directly whether its
+  subscription serves a media endpoint and reports the status, origin, content
+  type, byte count, and any `error.type` and `error.code`, without printing,
+  storing, or forwarding the response body.
+- Enable `POST /v1/images/generations` for the x.ai provider, after
+  `eggpass probe media` recorded a `200 application/json` answer from
+  `https://api.x.ai` on 2026-11-28. ChatGPT's candidate stays disabled: its
+  subscription token is refused at the OAuth boundary with `401`, so that
+  endpoint was never exercised and its support is unmeasured. Send `model`,
+  `prompt`, and `n` to the x.ai route; an OpenAI-shaped `size` is refused
+  with `400`.
 
 ### Changed
 
-- Refuse a part, field, or tool the translated path cannot carry with a named
-  `400` before the upstream runs, rather than dropping it silently.
+- Clarify that translated inputs the ChatGPT translator cannot represent
+  (including unsupported content parts and image/audio generation tools) get
+  named `400` errors, while provider policy separately strips exactly these
+  14 fields before forwarding: `background`, `conversation`, `max_tool_calls`,
+  `metadata`, `moderation`, `multi_agent`, `prompt`, `prompt_cache_retention`,
+  `safety_identifier`, `temperature`, `top_logprobs`, `top_p`, `truncation`,
+  `user`.
 - Answer a chat or Responses request without a readable `model` with
   `400 missing_model` instead of routing it to the default provider.
 

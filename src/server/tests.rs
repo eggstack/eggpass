@@ -1492,6 +1492,141 @@ fn a_streamed_response_without_a_content_type_reaches_a_streaming_client() {
 }
 
 #[test]
+fn plain_responses_error_keeps_message_code_and_status() {
+    let upstream_body = r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"synthetic quota limit"}}"#;
+    let stub = Stub::start(move |_| Reply::json(200, upstream_body));
+    let mut spec = chatgpt_stub_spec(&stub);
+    spec.policy.force_stream = false;
+    let harness = harness_with_spec(&stub, "secret-key", "chatgpt-token", spec);
+
+    let response = agent()
+        .post(harness.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer secret-key")
+        .header("Content-Type", "application/json")
+        .send(json!({"model":"gpt-5.6-sol","messages":[]}).to_string())
+        .expect("the proxy answers");
+
+    assert_eq!(response.status().as_u16(), 429);
+    let body = read_json_body(response);
+    assert_eq!(body["error"]["message"], "synthetic quota limit");
+    assert_eq!(
+        body["error"]["code"],
+        "subscription_sharing_usage_limit_exceeded"
+    );
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+}
+
+#[test]
+fn aggregated_responses_error_keeps_message_code_and_status() {
+    let upstream_body = r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"synthetic quota limit"}}"#;
+    let stub = Stub::start(move |_| Reply::json(200, upstream_body));
+    let harness = harness_with_spec(
+        &stub,
+        "secret-key",
+        "chatgpt-token",
+        chatgpt_stub_spec(&stub),
+    );
+
+    let response = agent()
+        .post(harness.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer secret-key")
+        .header("Content-Type", "application/json")
+        .send(json!({"model":"gpt-5.6-sol","messages":[]}).to_string())
+        .expect("the proxy answers");
+
+    assert_eq!(response.status().as_u16(), 429);
+    let body = read_json_body(response);
+    assert_eq!(body["error"]["message"], "synthetic quota limit");
+    assert_eq!(
+        body["error"]["code"],
+        "subscription_sharing_usage_limit_exceeded"
+    );
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+}
+
+#[test]
+fn an_unmappable_non_message_response_is_a_named_http_error() {
+    let upstream_body = r#"{"id":"resp_fixture","status":"completed","output":[{"type":"file_search_call","id":"fs_fixture"}]}"#;
+    let stub = Stub::start(move |_| Reply::json(200, upstream_body));
+    let harness = harness_with_spec(
+        &stub,
+        "secret-key",
+        "chatgpt-token",
+        chatgpt_stub_spec(&stub),
+    );
+
+    let response = agent()
+        .post(harness.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer secret-key")
+        .header("Content-Type", "application/json")
+        .send(json!({"model":"gpt-5.6-sol","messages":[]}).to_string())
+        .expect("the proxy answers");
+
+    assert_eq!(response.status().as_u16(), 502);
+    let body = read_json_body(response);
+    assert_eq!(body["error"]["code"], "unmappable_output_item");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("file_search_call")
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fs_fixture")
+    );
+}
+
+#[test]
+fn an_unmappable_stream_item_emits_a_terminal_named_error() {
+    let stub = Stub::start(|request| {
+        if request.path.starts_with("/v1/responses") {
+            Reply::Stream {
+                status: 200,
+                content_type: "text/event-stream",
+                chunks: vec![
+                    (
+                        Duration::from_millis(0),
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"file_search_call\",\"id\":\"fs_fixture\"}}\n\n".to_string(),
+                    ),
+                    (
+                        Duration::from_millis(0),
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n".to_string(),
+                    ),
+                ],
+            }
+        } else {
+            Reply::json(404, "{}")
+        }
+    });
+    let harness = harness_with_spec(
+        &stub,
+        "secret-key",
+        "chatgpt-token",
+        chatgpt_stub_spec(&stub),
+    );
+
+    let response = agent()
+        .post(harness.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer secret-key")
+        .header("Content-Type", "application/json")
+        .send(json!({"model":"gpt-5.6-sol","messages":[],"stream":true}).to_string())
+        .expect("the proxy answers");
+
+    assert_eq!(response.status().as_u16(), 200);
+    let body = response.into_body().read_to_string().expect("stream body");
+    assert!(body.contains(r#""finish_reason":"error""#), "{body}");
+    assert!(
+        body.contains(r#""code":"unmappable_output_item""#),
+        "{body}"
+    );
+    assert!(body.contains("fs_fixture"), "{body}");
+    assert!(body.contains("data: [DONE]"), "{body}");
+}
+
+#[test]
 fn usage_route_is_authenticated_cached_and_attaches_fresh_inference_state() {
     let stub = Stub::start(|request| {
         if request.path == crate::provider::usage::xai::BILLING_PATH {
@@ -1724,6 +1859,32 @@ fn a_native_responses_request_is_forwarded_untouched() {
     assert_eq!(
         answer["output"][0]["content"][0]["text"], "responses works",
         "{answer}"
+    );
+}
+
+#[test]
+fn a_native_provider_error_body_is_forwarded_byte_for_byte() {
+    // A native provider speaks the client's shape, so a 200 body is the
+    // client's to interpret — even when it carries an error object. The
+    // `!native` gate on the plain-body classifier is what keeps this body
+    // untouched; without it the proxy would rewrite it into its own error
+    // shape and change the status.
+    let upstream_body = r#"{"error":{"type":"server_error","code":"subscription_sharing_usage_unavailable","message":"the shared allowance is unavailable"}}"#;
+    let stub = Stub::start(move |_| Reply::json(200, upstream_body));
+    let harness = harness(&stub, "secret-key", "grok-token");
+
+    let response = agent()
+        .post(harness.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer secret-key")
+        .header("Content-Type", "application/json")
+        .send(chat_body().to_string())
+        .expect("the proxy answers");
+
+    assert_eq!(response.status().as_u16(), 200);
+    let body = response.into_body().read_to_string().expect("body text");
+    assert_eq!(
+        body, upstream_body,
+        "a native provider's body must not be reclassified or rewritten"
     );
 }
 
