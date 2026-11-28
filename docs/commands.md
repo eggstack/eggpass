@@ -19,7 +19,7 @@ Point an OpenAI-compatible client at `http://127.0.0.1:8484/v1` and send the key
 | Option | Meaning |
 | --- | --- |
 | `--config <PATH>` | Use a different TOML config file for this command. Other eggpass files stay in the usual data directory. |
-| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, or `usage`. |
+| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, or `usage`. |
 | `--verbose`, `-v` | Enable debug logging. |
 | `--help`, `-h` | Show help. |
 | `--version`, `-V` | Show the version. |
@@ -48,6 +48,15 @@ Without `--provider`, `login` offers enabled providers and `logout` offers provi
 
 **Exit codes:** `login` returns `0` on success or cancellation, `1` on failure, and `2` if device flow is requested for a provider that does not support it. `logout` returns `0` on success, cancellation, or failed provider-side revocation. Credential read or removal errors return `1`.
 
+## `refresh`
+
+```sh
+eggpass refresh                         # choose a signed-in provider
+eggpass refresh --provider openai       # select one directly
+```
+
+`refresh` forces an OAuth credential refresh immediately, even when the access token is not near expiry. It does not send an inference request or remove the existing credentials. Without `--provider`, the picker lists providers with stored credentials; cancelling does nothing. A successful refresh stores rotated credentials. If the provider rejects the refresh or the stored credentials have no refresh token, run `eggpass login --provider <ID>` to sign in again. The command returns `1` when an explicitly selected provider cannot be refreshed; with no selected provider and no stored credentials, it prints `Not logged in.` and returns `0`.
+
 ## `status`
 
 ```sh
@@ -66,7 +75,7 @@ eggpass usage --provider xai          # query one provider
 eggpass usage --json                 # machine-readable report
 ```
 
-`eggpass usage` first requests the running daemon's usage report, reusing its in-memory cached snapshot when available. A stale last-successful snapshot is shown with a warning on stderr. The CLI falls back to direct provider collection when the daemon is stopped or stale, the private runtime usage credential is missing or unreadable, or an older daemon returns `404`; after a connection failure it falls back only if a state recheck confirms the daemon is stopped or stale. Other daemon errors, rejected credentials, and malformed reports are surfaced rather than bypassed. By default it queries only providers enabled in configuration. `--provider` can select one enabled provider; selecting a disabled provider, or running the command when none are enabled, returns an actionable configuration error. Human-readable output shows the percentage and bar for the allowance left, plus each available reset time and countdown; JSON preserves the provider-reported fields. On the default xAI `api` upstream, the reported consumer-subscription quota is separate from inference requests, which are billed to the xAI API tier. The report's caption reflects the configured upstream. If quota is unavailable, the report may include the latest inference HTTP status kept by the daemon in memory. That endpoint reports only per-provider client-facing HTTP status codes, not prompts or response bodies.
+`eggpass usage` first requests the running daemon's usage report, reusing its in-memory cached snapshot when available. A stale last-successful snapshot is shown with a warning on stderr. The CLI falls back to direct provider collection when the daemon is stopped or stale, the private runtime usage credential is missing or unreadable, or an older daemon returns `404`; after a connection failure it falls back only if a state recheck confirms the daemon is stopped or stale. Other daemon errors, rejected credentials, and malformed reports are surfaced rather than bypassed. By default it queries only providers enabled in configuration. `--provider` can select one enabled provider; selecting a disabled provider, or running the command when none are enabled, returns an actionable configuration error. Human-readable output shows the percentage and bar for the allowance left, plus each available reset time and countdown; JSON preserves the provider-reported fields. For x.ai, the per-product breakdown is printed as plain rows under a heading that names the pool it divides, such as `Usage breakdown (share of the weekly pool)`: each row is that product's percentage of the same pool, not a separate allowance with a remainder of its own. On the default xAI `api` upstream, the reported consumer-subscription quota is separate from inference requests, which are billed to the xAI API tier. The report's caption reflects the configured upstream. If quota is unavailable, the report may include the latest inference HTTP status kept by the daemon in memory. That endpoint reports only per-provider client-facing HTTP status codes, not prompts or response bodies.
 
 **Exit codes:** `0` if at least one provider is signed in and not every selected provider failed operationally, `1` if every selected provider failed operationally, `2` if none is signed in.
 
@@ -77,6 +86,25 @@ The daemon also serves `GET /v1/usage` for clients that need a usage report over
 A complete report is retained only in daemon memory for 600 seconds from completion. Cache hits do not contact providers. A cold or expired request starts one shared refresh and its initiating client waits at most 30 seconds; if still running, that client receives `504` and the refresh continues. Other requests while it is active receive `202` with `Retry-After`. Timed-out providers alone are retried, for at most three retries after the initial attempt, spaced 5, 15, and 30 seconds apart. xAI usage HTTP requests have bounded 15-second request/body timeouts (and a 5-second connect cap); OAuth refresh requests have a 60-second total deadline, and the optional local Codex session has an 8-second deadline.
 
 On success, responses include `Cache-Control: private, no-store`, `X-Eggpass-Usage-Age` (integer seconds), and `X-Eggpass-Usage-Updated-At` (RFC 3339 UTC). `last_inference` is attached from the daemon's current in-memory state on each response. After all timeout retries fail, the last successful report is returned with `X-Eggpass-Usage-Stale: true` during a 600-second cooldown; if no successful report exists, the endpoint returns `503` with `Retry-After`. A process restart clears the snapshot and cooldown. There is no polling, disk persistence, or force-refresh operation.
+
+## `probe`
+
+```sh
+eggpass probe media --provider xai --model grok-imagine-image-2.0
+eggpass probe media --provider openai --model gpt-image-2.5-sunburst --json
+```
+
+`eggpass probe media` asks a provider directly whether its subscription serves a native media endpoint, without going through the proxy. That distance is the point: a media route that is not declared is refused with the proxy's own `404` before any upstream request, so a request through the daemon measures enablement rather than the provider. The probe sends one request on the candidate path (`POST /v1/images/generations` for both providers) using the token already stored for that provider. No client key is involved, and no response body is printed, stored, or written to a fixture.
+
+`--model` is required and has no default, because a vendor's current slug changes faster than this document; take it from the provider's own guide and record it with the result. A slug is accepted only when it is letters, digits, dots, underscores, and hyphens. `--path` is optional and must match the provider's candidate path. `--body` reads a JSON request object from a file instead of the provider's documented minimal body, and sets its `model` to `--model`, so the two cannot disagree. The default bodies differ because the two documents do: x.ai's image guide shows `model` and `prompt` and answers `400` to an OpenAI-shaped `size`.
+
+The report names the provider, the candidate path, the method the measurement came from, the request model, the xAI auth mode (`api` or `build`, and `null` for OpenAI), the origin actually contacted, the HTTP status, the content type, the response byte count, whether a `2xx` carried a content type the provider spec accepts, the response's `error.type` and `error.code` when the body is JSON, the UTC date it ran, and the source and scope of the signal. `--json` prints the same fields as one object.
+
+Read a result literally. A `2xx` with an accepted content type is provider support for that model on that origin. A `401` or `403` answers a question about credential custody, not about the path. A `404` names either the model or the path, and the record has to say which was sent. A `2xx` with an unaccepted content type is a mismatch, not a success.
+
+Stop the daemon with `eggpass stop` first. The probe shares the credential store with the daemon, and two processes refreshing one token can invalidate each other's copy. A running daemon produces a warning on stderr, not a refusal.
+
+**Exit codes:** `0` when a report was produced, whatever status the provider returned. `1` when the provider is disabled or not signed in, the model, path, or body is unusable, or the request could not be sent.
 
 ## `run`, `stop`, and `restart`
 
@@ -110,6 +138,19 @@ ssh -L 8484:127.0.0.1:8484 box
 
 **Exit codes:** `0` if the value is shown or applied, including when already serving it. `1` for an invalid or unavailable address, a write failure, or a failed restart.
 
+## `eggpool`
+
+```sh
+eggpass eggpool --control pool.example:18443 --server-name pool.example --ca ./eggpool-ca.pem --label workstation
+eggpass eggpool --revoke
+```
+
+Setup writes non-secret connection settings to [eggpool], creates an EggPass API key for the agent, and prints one epagent1. enrollment ticket to stdout. Treat the ticket as a secret: it contains the one-time enrollment credential and the EggPass API key, and is shown only once. If the daemon is already running on loopback, setup restarts it to activate the tunnel; if it is stopped, setup leaves it stopped. The listener must remain loopback-only while EggPool is enabled. eggpass status reports connection state without printing credentials.
+
+--revoke stops a running daemon before removing local enrollment state and the EggPool API key. It restarts only if another EggPass API key remains; otherwise the daemon stays stopped. It does not contact EggPool to revoke a certificate already issued there; that server-side operation must be provided by EggPool.
+
+Exit code: 0 on success; 1 if settings, credentials, the CA file, or daemon restart cannot be handled.
+
 ## `key`
 
 ```sh
@@ -137,15 +178,20 @@ Opens the config in `$EDITOR`, then `$VISUAL`, then `helix`, `vim`, or `nano`, f
 
 ## `croncheck`
 
-Start the daemon only if it is not already running. It is intended for a crontab, but it still requires a client key and can fail. Ordinary success is quiet.
+Start the daemon only if it is not already running. It is intended for a user crontab, requires a client key, and does not refresh provider tokens itself. Ordinary success is quiet.
 
 ```sh
 eggpass croncheck
 ```
 
+For the standard per-user install at `~/.local/bin/eggpass`, add both lines to the same user's crontab (`crontab -e`) to start at boot and check every five minutes:
+
 ```cron
-*/5 * * * * /usr/local/bin/eggpass croncheck >> ~/.config/eggpass/cron.log 2>&1
+@reboot "$HOME/.local/bin/eggpass" croncheck >> "$HOME/.config/eggpass/cron.log" 2>&1
+*/5 * * * * "$HOME/.local/bin/eggpass" croncheck >> "$HOME/.config/eggpass/cron.log" 2>&1
 ```
+
+If the binary is elsewhere, replace its path with the absolute path from `command -v eggpass`. These entries assume the default data directory; if you use `EGGPASS_HOME` or `XDG_CONFIG_HOME`, set the same value in the crontab. The running daemon, not `croncheck`, checks enabled xAI/Grok and OpenAI/ChatGPT credentials once a minute and refreshes tokens within five minutes of expiry; see [How it works](how-it-works.md).
 
 **Exit codes:** `0` if already running or started, `1` on failure.
 

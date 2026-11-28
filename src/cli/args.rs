@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::provider::ProviderId;
+use crate::provider::{ProviderId, media_probe};
 
 /// The subcommand the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,11 @@ pub enum Command {
         /// The provider to sign out of, when it was named.
         provider: Option<ProviderId>,
     },
+    /// Force-refresh a provider's stored credentials.
+    Refresh {
+        /// The provider to refresh, when it was named.
+        provider: Option<ProviderId>,
+    },
     /// Report account and daemon state.
     Status,
     /// Report how much of the subscription allowance remains.
@@ -34,6 +39,11 @@ pub enum Command {
         provider: Option<ProviderId>,
         /// Print the report as JSON.
         json: bool,
+    },
+    /// Measure a provider endpoint outside the proxy.
+    Probe {
+        /// What to measure.
+        action: ProbeAction,
     },
     /// Start the server as a background daemon.
     Run {
@@ -70,6 +80,29 @@ pub enum Command {
         /// What to do with the keys.
         action: KeyAction,
     },
+    /// Configure or revoke an EggPool client connection.
+    Eggpool {
+        /// What to do with the EggPool connection.
+        action: EggpoolAction,
+    },
+}
+
+/// What `eggpass probe` was asked to measure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeAction {
+    /// Ask a provider directly whether it serves a media endpoint.
+    Media {
+        /// The provider to ask.
+        provider: ProviderId,
+        /// The model slug to send.
+        model: String,
+        /// An explicit candidate path, when one was given.
+        path: Option<String>,
+        /// A file holding the JSON request body, when one was given.
+        body: Option<PathBuf>,
+        /// Print the report as JSON.
+        json: bool,
+    },
 }
 
 /// What `eggpass key` was asked to do.
@@ -89,6 +122,33 @@ pub enum KeyAction {
         /// Whether to take every key away.
         all: bool,
     },
+}
+
+/// What `eggpass eggpool` was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EggpoolAction {
+    /// Configure a connection to EggPool.
+    Setup {
+        /// The EggPool control endpoint.
+        control: EggpoolControl,
+        /// The TLS server name expected by EggPool.
+        server_name: String,
+        /// The CA certificate bundle to trust.
+        ca: PathBuf,
+        /// An optional display label for this connection.
+        label: Option<String>,
+    },
+    /// Revoke the configured EggPool connection.
+    Revoke,
+}
+
+/// The host and port of an EggPool control endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EggpoolControl {
+    /// Hostname or IP address (without IPv6 brackets).
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
 }
 
 /// A parsed command line.
@@ -275,6 +335,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, Us
             }
             Command::Logout { provider }
         }
+        "refresh" => {
+            expect_no_args(&name, &rest)?;
+            Command::Refresh { provider }
+        }
         "status" => {
             expect_no_args(&name, &rest)?;
             Command::Status
@@ -296,6 +360,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, Us
                 });
             }
             Command::Usage { provider, json }
+        }
+        "probe" => {
+            let action = parse_probe_action(&rest, provider)?;
+            Command::Probe { action }
         }
         "run" => {
             let mut foreground = false;
@@ -395,6 +463,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, Us
         "key" => {
             let action = parse_key_action(&rest)?;
             Command::Key { action }
+        }
+        "eggpool" => {
+            if provider.is_some() {
+                return Err(UsageError {
+                    message: "`eggpass eggpool` discovers providers through `/v1/models` and does not accept `--provider`".to_string(),
+                });
+            }
+            let action = parse_eggpool_action(&rest)?;
+            Command::Eggpool { action }
         }
         other => {
             return Err(UsageError {
@@ -504,6 +581,263 @@ fn parse_key_action(rest: &[String]) -> Result<KeyAction, UsageError> {
     }
 }
 
+/// Parse the arguments of `eggpass probe`.
+fn parse_probe_action(
+    rest: &[String],
+    provider: Option<ProviderId>,
+) -> Result<ProbeAction, UsageError> {
+    let Some(first) = rest.first() else {
+        return Err(UsageError {
+            message: "`eggpass probe` needs an action (expected \"media\")".to_string(),
+        });
+    };
+
+    match first.as_str() {
+        "media" => {
+            let mut model: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut body: Option<PathBuf> = None;
+            let mut json = false;
+            let mut index = 1usize;
+
+            while index < rest.len() {
+                let arg = rest[index].as_str();
+                match arg {
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ if arg == "--model" || arg.starts_with("--model=") => {
+                        let value = option_value(rest, &mut index, "--model", arg)?;
+                        model = Some(value.to_string());
+                    }
+                    _ if arg == "--path" || arg.starts_with("--path=") => {
+                        let value = option_value(rest, &mut index, "--path", arg)?;
+                        path = Some(value.to_string());
+                    }
+                    _ if arg == "--body" || arg.starts_with("--body=") => {
+                        let value = option_value(rest, &mut index, "--body", arg)?;
+                        body = Some(PathBuf::from(value));
+                    }
+                    other => {
+                        return Err(UsageError {
+                            message: format!("unknown option `{other}` for `eggpass probe media`"),
+                        });
+                    }
+                }
+            }
+
+            // Without a provider there is no origin to measure and no
+            // credential to measure it with, so this is a usage error rather
+            // than a guess at a default.
+            let Some(provider) = provider else {
+                return Err(UsageError {
+                    message: "`eggpass probe media` requires `--provider` (xai or openai); \
+                              the origin and the credential differ per provider"
+                        .to_string(),
+                });
+            };
+            let Some(model) = model else {
+                return Err(UsageError {
+                    message: "`eggpass probe media` requires `--model`; there is no default, \
+                              because a retired slug measures the wrong model — take it from \
+                              the provider's current documentation"
+                        .to_string(),
+                });
+            };
+            if !media_probe::valid_model_slug(&model) {
+                return Err(UsageError {
+                    message: format!(
+                        "the model slug `{model}` may contain only letters, digits, dot, \
+                         underscore, and hyphen"
+                    ),
+                });
+            }
+
+            Ok(ProbeAction::Media {
+                provider,
+                model,
+                path,
+                body,
+                json,
+            })
+        }
+        other => Err(UsageError {
+            message: format!("unknown action `{other}` for `eggpass probe` (expected \"media\")"),
+        }),
+    }
+}
+
+/// Parse the arguments of `eggpass eggpool`.
+fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
+    let mut revoke = false;
+    let mut setup_flag_seen = false;
+    let mut control = None;
+    let mut server_name = None;
+    let mut ca = None;
+    let mut label = None;
+    let mut index = 0usize;
+
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        match arg {
+            "--revoke" => {
+                if revoke {
+                    return Err(UsageError {
+                        message: "`--revoke` may only be specified once".to_string(),
+                    });
+                }
+                revoke = true;
+                index += 1;
+            }
+            _ if arg == "--control" || arg.starts_with("--control=") => {
+                setup_flag_seen = true;
+                if control.is_some() {
+                    return Err(UsageError {
+                        message: "`--control` may only be specified once".to_string(),
+                    });
+                }
+                let value = option_value(rest, &mut index, "--control", arg)?;
+                control = Some(parse_eggpool_control(value)?);
+            }
+            _ if arg == "--server-name" || arg.starts_with("--server-name=") => {
+                setup_flag_seen = true;
+                if server_name.is_some() {
+                    return Err(UsageError {
+                        message: "`--server-name` may only be specified once".to_string(),
+                    });
+                }
+                let value = option_value(rest, &mut index, "--server-name", arg)?;
+                server_name = Some(value.to_string());
+            }
+            _ if arg == "--ca" || arg.starts_with("--ca=") => {
+                setup_flag_seen = true;
+                if ca.is_some() {
+                    return Err(UsageError {
+                        message: "`--ca` may only be specified once".to_string(),
+                    });
+                }
+                let value = option_value(rest, &mut index, "--ca", arg)?;
+                ca = Some(PathBuf::from(value));
+            }
+            _ if arg == "--label" || arg.starts_with("--label=") => {
+                setup_flag_seen = true;
+                if label.is_some() {
+                    return Err(UsageError {
+                        message: "`--label` may only be specified once".to_string(),
+                    });
+                }
+                let value = option_value(rest, &mut index, "--label", arg)?;
+                label = Some(value.to_string());
+            }
+            _ if arg.starts_with('-') => {
+                return Err(UsageError {
+                    message: format!("unknown option `{arg}` for `eggpass eggpool`"),
+                });
+            }
+            _ => {
+                return Err(UsageError {
+                    message: format!(
+                        "`eggpass eggpool` does not take positional arguments (got `{arg}`)"
+                    ),
+                });
+            }
+        }
+    }
+
+    if revoke {
+        if setup_flag_seen {
+            return Err(UsageError {
+                message: "`--revoke` cannot be combined with EggPool setup options".to_string(),
+            });
+        }
+        return Ok(EggpoolAction::Revoke);
+    }
+
+    let mut missing = Vec::new();
+    if control.is_none() {
+        missing.push("--control");
+    }
+    if server_name.is_none() {
+        missing.push("--server-name");
+    }
+    if ca.is_none() {
+        missing.push("--ca");
+    }
+    if !missing.is_empty() {
+        return Err(UsageError {
+            message: format!("`eggpass eggpool` setup requires {}", missing.join(", ")),
+        });
+    }
+
+    Ok(EggpoolAction::Setup {
+        control: control.expect("required above"),
+        server_name: server_name.expect("required above"),
+        ca: ca.expect("required above"),
+        label,
+    })
+}
+
+/// Read a required option value in either `--option VALUE` or `--option=VALUE` form.
+fn option_value<'a>(
+    rest: &'a [String],
+    index: &mut usize,
+    option: &str,
+    arg: &'a str,
+) -> Result<&'a str, UsageError> {
+    let value = if arg == option {
+        let value = rest.get(*index + 1).ok_or_else(|| UsageError {
+            message: format!("`{option}` requires a value"),
+        })?;
+        if value.starts_with("--") {
+            return Err(UsageError {
+                message: format!("`{option}` requires a value"),
+            });
+        }
+        *index += 2;
+        value.as_str()
+    } else {
+        *index += 1;
+        arg.strip_prefix(&format!("{option}=")).unwrap_or_default()
+    };
+    if value.is_empty() {
+        return Err(UsageError {
+            message: format!("`{option}` requires a non-empty value"),
+        });
+    }
+    Ok(value)
+}
+
+/// Parse and validate an EggPool `HOST:PORT` control endpoint.
+fn parse_eggpool_control(value: &str) -> Result<EggpoolControl, UsageError> {
+    let invalid = || UsageError {
+        message: format!("invalid EggPool control address `{value}` (expected HOST:PORT)"),
+    };
+    let (host, port) = if value.starts_with('[') {
+        let close = value.find(']').ok_or_else(invalid)?;
+        let host = &value[1..close];
+        let port = value[close + 1..].strip_prefix(':').ok_or_else(invalid)?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+        (host, port)
+    } else {
+        let (host, port) = value.split_once(':').ok_or_else(invalid)?;
+        if host.contains(':') {
+            return Err(invalid());
+        }
+        (host, port)
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let port = parse_port(port)?;
+    Ok(EggpoolControl {
+        host: host.to_string(),
+        port,
+    })
+}
+
 /// Parse the number of a key given on the command line.
 fn parse_key_number(value: &str) -> Result<u32, UsageError> {
     let number: u32 = value.parse().map_err(|_| UsageError {
@@ -528,6 +862,7 @@ pub fn global_help() -> String {
          COMMANDS:\n    \
              login       Authenticate with a provider over OAuth\n    \
              logout      Revoke and remove stored credentials\n    \
+             refresh     Force-refresh a provider's stored credentials\n    \
              status      Show account and daemon state\n    \
              usage       Show how much of the subscription allowance remains\n    \
              run         Start the server as a background daemon\n    \
@@ -538,7 +873,9 @@ pub fn global_help() -> String {
              edit        Open the config file in your editor\n    \
              croncheck   Start the daemon only if it is not already running\n    \
              update      Update to the latest released version\n    \
-             key         Issue, list and revoke the keys clients use\n\
+             key         Issue, list and revoke the keys clients use\n    \
+             eggpool     Configure or revoke an EggPool connection\n    \
+             probe       Measure a provider media endpoint directly\n\
          \n\
          OPTIONS:\n    \
              --config <path>     Use a different config file\n    \
@@ -564,6 +901,7 @@ pub fn command_help(name: &str) -> String {
             Revoke and remove the stored credentials. Without --provider a picker\n\
             lists the providers you are signed in to.\n"
             .to_string(),
+        "refresh" => "eggpass refresh [--provider ID]\n\nForce-refresh stored credentials without sending an inference request.\nWithout --provider, choose from signed-in providers.\n".to_string(),
         "status" => "eggpass status\n\nShow account state and daemon state.\n".to_string(),
         "usage" => {
             "eggpass usage [--json]\n\n\
@@ -606,6 +944,28 @@ pub fn command_help(name: &str) -> String {
             revoke --all  Revoke every key\n"
                 .to_string()
         }
+        "eggpool" => "eggpass eggpool [--control HOST:PORT --server-name NAME --ca PATH --label NAME]\n\n\
+            eggpass eggpool --revoke\n\n\
+            Configure EggPool and print a one-time enrollment ticket;\n\
+            the CA bundle stays local, and the EggPass listener must remain on loopback.\n\n\
+            --control HOST:PORT   EggPool control endpoint\n\
+            --server-name NAME   TLS server name expected by EggPool\n\
+            --ca PATH            CA certificate bundle to trust\n\
+            --label NAME         Optional connection label\n\
+            --revoke             Revoke the configured EggPool connection\n"
+            .to_string(),
+        "probe" => "eggpass probe media --provider ID --model SLUG [--path PATH] [--body FILE] [--json]\n\n\
+            Ask a provider directly whether it serves a media candidate, outside\n\
+            the proxy. The report records the status, content type, byte count,\n\
+            and any error type and code; the response body is never printed or\n\
+            stored. Run it with the daemon stopped, so two processes never\n\
+            refresh one token.\n\n\
+            --provider ID   xai or openai\n\
+            --model SLUG    the model to send; there is no default\n\
+            --path PATH     an explicit candidate path, which must match\n\
+            --body FILE     a JSON request body instead of the default\n\
+            --json          print the report as JSON\n"
+            .to_string(),
         other => format!("unknown command `{other}`\n"),
     }
 }
@@ -754,6 +1114,25 @@ mod tests {
     }
 
     #[test]
+    fn refresh_accepts_a_provider_before_or_after_the_command() {
+        for args in [
+            vec!["--provider", "openai", "refresh"],
+            vec!["refresh", "--provider=openai"],
+        ] {
+            let ParseOutcome::Run(cli) = parse_args(&args).unwrap() else {
+                panic!("expected a command")
+            };
+            assert_eq!(
+                cli.command,
+                Command::Refresh {
+                    provider: Some(ProviderId::OpenAi)
+                }
+            );
+        }
+        assert!(parse_args(&["refresh", "extra"]).is_err());
+    }
+
+    #[test]
     fn an_unknown_provider_is_a_usage_error() {
         assert!(parse_args(&["--provider", "nope", "login"]).is_err());
     }
@@ -803,6 +1182,15 @@ mod tests {
         let usage = command_help("usage");
         assert!(usage.contains("allowance remains"), "{usage}");
         assert!(!usage.contains("allowance is used"), "{usage}");
+    }
+
+    #[test]
+    fn refresh_has_command_help() {
+        let ParseOutcome::Help(text) = parse_args(&["refresh", "--help"]).unwrap() else {
+            panic!("expected help")
+        };
+        assert!(text.contains("Force-refresh stored credentials"), "{text}");
+        assert!(text.contains("--provider"), "{text}");
     }
 
     #[test]
@@ -943,5 +1331,220 @@ mod tests {
             panic!("expected help")
         };
         assert!(text.contains("--json"), "{text}");
+    }
+
+    #[test]
+    fn probe_media_is_parsed() {
+        let ParseOutcome::Run(cli) = parse_args(&[
+            "probe",
+            "media",
+            "--provider",
+            "xai",
+            "--model",
+            "grok-imagine-image-2.0",
+            "--json",
+        ])
+        .unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Probe {
+                action: ProbeAction::Media {
+                    provider: ProviderId::Xai,
+                    model: "grok-imagine-image-2.0".to_string(),
+                    path: None,
+                    body: None,
+                    json: true,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn probe_media_takes_a_path_and_a_body() {
+        let ParseOutcome::Run(cli) = parse_args(&[
+            "probe",
+            "media",
+            "--provider=openai",
+            "--model=gpt-image-2.5-sunburst",
+            "--path",
+            "/v1/images/generations",
+            "--body",
+            "/tmp/body.json",
+        ])
+        .unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Probe {
+                action: ProbeAction::Media {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-image-2.5-sunburst".to_string(),
+                    path: Some("/v1/images/generations".to_string()),
+                    body: Some(PathBuf::from("/tmp/body.json")),
+                    json: false,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn probe_media_requires_a_provider_and_a_model() {
+        assert!(parse_args(&["probe", "media", "--model", "a-model"]).is_err());
+        assert!(parse_args(&["probe", "media", "--provider", "xai"]).is_err());
+        assert!(parse_args(&["probe"]).is_err());
+        assert!(
+            parse_args(&["probe", "audio", "--provider", "xai", "--model", "a-model"]).is_err()
+        );
+        assert!(
+            parse_args(&[
+                "probe",
+                "media",
+                "--provider",
+                "xai",
+                "--model",
+                "m",
+                "--nope"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn probe_media_rejects_a_model_slug_that_is_not_a_slug() {
+        for model in ["grok 2", "grok\"2", "grok;2", ""] {
+            assert!(
+                parse_args(&["probe", "media", "--provider", "xai", "--model", model]).is_err(),
+                "accepted {model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_command_has_its_own_help() {
+        assert!(global_help().contains("probe       Measure a provider media endpoint directly"));
+        let ParseOutcome::Help(text) = parse_args(&["probe", "--help"]).unwrap() else {
+            panic!("expected help")
+        };
+        assert!(text.contains("--model SLUG"), "{text}");
+        assert!(text.contains("--json"), "{text}");
+    }
+    #[test]
+    fn eggpool_setup_and_revoke_actions_are_parsed() {
+        let ParseOutcome::Run(cli) = parse_args(&[
+            "eggpool",
+            "--control",
+            "pool.example:8443",
+            "--server-name",
+            "eggpool.internal",
+            "--ca",
+            "/etc/ssl/eggpool.pem",
+            "--label",
+            "work",
+        ])
+        .unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Eggpool {
+                action: EggpoolAction::Setup {
+                    control: EggpoolControl {
+                        host: "pool.example".to_string(),
+                        port: 8443,
+                    },
+                    server_name: "eggpool.internal".to_string(),
+                    ca: PathBuf::from("/etc/ssl/eggpool.pem"),
+                    label: Some("work".to_string()),
+                },
+            }
+        );
+
+        let ParseOutcome::Run(cli) = parse_args(&["eggpool", "--revoke"]).unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Eggpool {
+                action: EggpoolAction::Revoke,
+            }
+        );
+    }
+
+    #[test]
+    fn eggpool_setup_label_is_optional_and_equals_values_work() {
+        let ParseOutcome::Run(cli) = parse_args(&[
+            "eggpool",
+            "--control=127.0.0.1:7000",
+            "--server-name=pool.internal",
+            "--ca=/tmp/ca.pem",
+        ])
+        .unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Eggpool {
+                action: EggpoolAction::Setup {
+                    control: EggpoolControl {
+                        host: "127.0.0.1".to_string(),
+                        port: 7000,
+                    },
+                    server_name: "pool.internal".to_string(),
+                    ca: PathBuf::from("/tmp/ca.pem"),
+                    label: None,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_eggpool_option_combinations_are_usage_errors() {
+        for args in [
+            vec!["eggpool", "--revoke", "--control", "pool:443"],
+            vec!["eggpool", "--revoke", "--server-name", "pool"],
+            vec!["eggpool", "--revoke", "--ca", "ca.pem"],
+            vec!["eggpool", "--revoke", "--label", "pool"],
+            vec!["eggpool", "--control", "pool:443", "--server-name", "pool"],
+            vec!["eggpool", "--control", "pool:443", "--ca", "ca.pem"],
+            vec!["eggpool", "--server-name", "pool", "--ca", "ca.pem"],
+            vec![
+                "eggpool",
+                "--control",
+                "pool:0",
+                "--server-name",
+                "pool",
+                "--ca",
+                "ca.pem",
+            ],
+            vec![
+                "eggpool",
+                "--control",
+                "pool:443",
+                "--server-name",
+                "pool",
+                "--ca",
+                "ca.pem",
+                "--provider",
+                "xai",
+            ],
+        ] {
+            assert!(parse_args(&args).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn eggpool_help_describes_both_actions_and_global_help_lists_it() {
+        assert!(global_help().contains("eggpool     Configure or revoke an EggPool connection"));
+        let ParseOutcome::Help(text) = parse_args(&["eggpool", "--help"]).unwrap() else {
+            panic!("expected help")
+        };
+        assert!(text.contains("--control HOST:PORT"), "{text}");
+        assert!(text.contains("--revoke"), "{text}");
+        assert!(text.contains("one-time enrollment ticket"), "{text}");
+        assert!(!text.contains("/v1/models"), "{text}");
+        assert!(!text.contains("--provider"), "{text}");
     }
 }

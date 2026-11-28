@@ -50,6 +50,10 @@ pub struct UsageReport {
     /// The quota windows, in the order they are printed.
     pub windows: Vec<QuotaWindow>,
     /// A per-product breakdown of the same allowance.
+    ///
+    /// Each entry is that product's share of the one allowance, not a
+    /// separate quota with a remainder of its own. The provider reports the
+    /// shares on its own terms; they are not renormalised here.
     pub breakdown: Vec<ProductUsage>,
     /// Purchased credit, when the provider reports any.
     pub credits: Option<Credits>,
@@ -118,12 +122,12 @@ impl WindowLabel {
     }
 }
 
-/// A product's share of the same allowance.
+/// A product's contribution to the same allowance.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProductUsage {
     /// The product id, as the provider spells it.
     pub product: String,
-    /// How much of the product's share is used, 0–100.
+    /// How much of the same allowance the product accounts for, 0–100.
     ///
     /// `None` means the provider did not say. It never means zero.
     pub used_percent: Option<f64>,

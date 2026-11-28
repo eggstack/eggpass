@@ -6,6 +6,52 @@ Notable changes to eggpass are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Carry non-text content through ChatGPT's Chat Completions translation:
+  `image_url` becomes `input_image` with `detail` preserved, and `input_audio`
+  and file parts are mapped to their Responses equivalents. An image-only
+  message no longer disappears.
+- Return a refusal as a non-text `content` part, in both non-streaming and
+  streaming answers, instead of an empty answer.
+- Carry request fields with a mechanical Responses equivalent, including
+  `response_format` to `text.format`, and pass Responses-native tools through.
+- Add an optional `server.max_body_bytes` setting, defaulting to 32 MiB.
+- Add probe-gated routing for native media endpoints. A route is enabled only
+  after `eggpass probe media` records a provider-side success for it, so an
+  unprobed path still answers `404`.
+- Add `eggpass probe media`, which asks a provider directly whether its
+  subscription serves a media endpoint and reports the status, origin, content
+  type, byte count, and any `error.type` and `error.code`, without printing,
+  storing, or forwarding the response body.
+- Enable `POST /v1/images/generations` for the x.ai provider, after
+  `eggpass probe media` recorded a `200 application/json` answer from
+  `https://api.x.ai` on 2026-11-28. ChatGPT's candidate stays disabled: its
+  subscription token is refused at the OAuth boundary with `401`, so that
+  endpoint was never exercised and its support is unmeasured. Send `model`,
+  `prompt`, and `n` to the x.ai route; an OpenAI-shaped `size` is refused
+  with `400`.
+
+### Changed
+
+- Clarify that translated inputs the ChatGPT translator cannot represent
+  (including unsupported content parts and image/audio generation tools) get
+  named `400` errors, while provider policy separately strips exactly these
+  14 fields before forwarding: `background`, `conversation`, `max_tool_calls`,
+  `metadata`, `moderation`, `multi_agent`, `prompt`, `prompt_cache_retention`,
+  `safety_identifier`, `temperature`, `top_logprobs`, `top_p`, `truncation`,
+  `user`.
+- Answer a chat or Responses request without a readable `model` with
+  `400 missing_model` instead of routing it to the default provider.
+
+### Fixed
+
+- Show x.ai product usage as shares of the same weekly pool under one meter,
+  not as separate `% left` bars that read as independent allowances.
+- Fail an answer or stream whose content cannot be expressed in the Chat
+  Completions shape with `unmappable_output_item` instead of empty content.
+- Name the limit and the inline-media cause in the `413` response.
+
 ## [0.1.3] - 2026-11-22
 
 ### Added
