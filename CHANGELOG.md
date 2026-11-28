@@ -46,6 +46,8 @@ Notable changes to eggpass are listed here. The format follows
 
 ### Fixed
 
+- Show x.ai product usage as shares of the same weekly pool under one meter,
+  not as separate `% left` bars that read as independent allowances.
 - Fail an answer or stream whose content cannot be expressed in the Chat
   Completions shape with `unmappable_output_item` instead of empty content.
 - Name the limit and the inline-media cause in the `413` response.

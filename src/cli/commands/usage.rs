@@ -15,6 +15,11 @@
 //! is metered against the xAI API tier and does **not** draw from the
 //! consumer subscription the billing endpoint reports.
 //!
+//! A product row is not a second allowance. It is that product's share of the
+//! same pool the window above reports, on the provider's own reporting
+//! terms. That is why the rows are printed without bars and without a
+//! percentage left: a share of a pool has no remainder of its own.
+//!
 //! # What is never printed
 //!
 //! No token, no `Authorization` header, no raw upstream body. The billing
@@ -777,28 +782,30 @@ fn render_reported(
     // An explicit state is the provider's answer, and it replaces every
     // percentage in the block: a breakdown of products with percentages
     // beside it would say something the state has already answered.
-    if report.state.is_none() {
+    if report.state.is_none() && !report.breakdown.is_empty() {
+        out.push_str(&format!("  {}\n", breakdown_heading(report)));
         for product in &report.breakdown {
             match product.used_percent {
+                // The product percentages are shares of the same allowance
+                // the window above reports, not separate quotas. They are
+                // plain rows for that reason: a bar per product would suggest
+                // an allowance of its own.
                 Some(percent) => {
-                    let left = left_percent(percent);
                     out.push_str(&format!(
-                        "  {:<width$}{}  {} left",
+                        "    {:<width$}{}\n",
                         product.product,
-                        bar(left),
-                        percent_text(left),
+                        percent_text(percent),
                         width = PRODUCT_WIDTH
                     ));
                 }
                 None => {
                     out.push_str(&format!(
-                        "  {:<width$}unavailable",
+                        "    {:<width$}unavailable\n",
                         product.product,
                         width = PRODUCT_WIDTH
                     ));
                 }
             }
-            out.push('\n');
         }
     }
 
@@ -824,6 +831,24 @@ fn render_reported(
     // on the `api` upstream the number is not what `eggpass` spends.
     render_caption(out, caption);
     render_source(out, source);
+}
+
+/// The heading above the product rows.
+///
+/// The rows are shares of the same allowance the window above reports, so the
+/// heading names that allowance. A report with no single window to name says
+/// "the same pool" rather than inventing one.
+fn breakdown_heading(report: &UsageReport) -> String {
+    let pool = match report.windows.as_slice() {
+        [window] => match &window.label {
+            WindowLabel::Weekly => "the weekly pool",
+            WindowLabel::Monthly => "the monthly pool",
+            WindowLabel::Daily => "the daily pool",
+            _ => "the same pool",
+        },
+        _ => "the same pool",
+    };
+    format!("Usage breakdown (share of {pool})")
 }
 
 /// A labelled line.
@@ -1127,6 +1152,7 @@ mod tests {
         assert!(text.contains("not eligible for this plan"), "{text}");
         assert!(!text.contains("50%"), "{text}");
         assert!(!text.contains("GrokBuild"), "{text}");
+        assert!(!text.contains("Usage breakdown"), "{text}");
     }
 
     #[test]
@@ -1399,24 +1425,63 @@ mod tests {
     }
 
     #[test]
-    fn the_products_are_shown_under_the_window() {
-        let mut report = reported_report(Some(40.0));
+    fn the_products_are_shares_of_the_same_window() {
+        let mut report = reported_report(Some(12.0));
         report.breakdown = vec![
             ProductUsage {
-                product: "GrokBuild".to_string(),
-                used_percent: Some(50.0),
+                product: "Api".to_string(),
+                used_percent: Some(11.0),
             },
             ProductUsage {
                 product: "GrokChat".to_string(),
-                used_percent: Some(20.0),
+                used_percent: Some(1.0),
             },
         ];
 
         let text = render(&[entry(ProviderUsage::Reported { report })]);
-        assert!(text.contains("GrokBuild"), "{text}");
-        assert!(text.contains("50% left"), "{text}");
-        assert!(text.contains("GrokChat"), "{text}");
-        assert!(text.contains("80% left"), "{text}");
+        assert!(
+            text.contains("Usage breakdown (share of the weekly pool)"),
+            "{text}"
+        );
+
+        let api = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("Api "))
+            .unwrap_or_else(|| panic!("no Api row in {text}"));
+        assert!(api.trim_end().ends_with("11%"), "{api:?}");
+        assert!(!api.contains(FILLED), "{api:?}");
+        assert!(!api.contains("left"), "{api:?}");
+
+        let chat = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("GrokChat "))
+            .unwrap_or_else(|| panic!("no GrokChat row in {text}"));
+        assert!(chat.trim_end().ends_with("1%"), "{chat:?}");
+        assert!(!chat.contains(FILLED), "{chat:?}");
+        assert!(!chat.contains("left"), "{chat:?}");
+
+        // The window keeps its bar; the product rows add none.
+        assert_eq!(
+            text.matches(FILLED).count(),
+            bar(88.0).matches(FILLED).count(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_breakdown_heading_names_the_window_it_divides() {
+        let mut report = reported_report(Some(40.0));
+        report.windows[0].label = WindowLabel::Monthly;
+        report.breakdown = vec![ProductUsage {
+            product: "Api".to_string(),
+            used_percent: Some(10.0),
+        }];
+
+        let text = render(&[entry(ProviderUsage::Reported { report })]);
+        assert!(
+            text.contains("Usage breakdown (share of the monthly pool)"),
+            "{text}"
+        );
     }
 
     #[test]
