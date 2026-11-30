@@ -614,7 +614,85 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// How a request body is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// The head announced no body.
+    None,
+    /// A body of exactly this many bytes.
+    Length(usize),
+    /// A chunked body.
+    Chunked,
+}
+
+/// Every value of a header, in the order the client sent them.
+fn all_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+/// Decide how the body is framed, or refuse a head this server cannot agree on.
+///
+/// Guessing here is what let an unread body prefix the next request: an
+/// unparseable `Content-Length` used to mean "no body", so its bytes were read
+/// as the next request line. A shape a proxy in front of this server could
+/// have framed differently is refused instead of resolved.
+fn framing(headers: &[(String, String)]) -> Result<Framing, BodyError> {
+    let lengths = all_values(headers, "content-length");
+    let encodings = all_values(headers, "transfer-encoding");
+
+    // A proxy may have honoured either header. The server cannot tell which,
+    // so it must not pick one.
+    if !encodings.is_empty() && !lengths.is_empty() {
+        return Err(BodyError::Malformed);
+    }
+
+    if !encodings.is_empty() {
+        // RFC 9112 §6.1: combine the field lines, in order, into one list.
+        let combined = encodings.join(",");
+        let mut codings = combined.split(',').map(str::trim);
+        let only = codings.next().unwrap_or_default();
+        // The only framing implemented here is a single `chunked`. This also
+        // rejects `xchunked`, `gzip, chunked`, and an empty list.
+        if codings.next().is_some() || !only.eq_ignore_ascii_case("chunked") {
+            return Err(BodyError::Malformed);
+        }
+        return Ok(Framing::Chunked);
+    }
+
+    let mut length = None;
+    for value in &lengths {
+        // `str::parse` would accept a leading `+`, which is not
+        // `Content-Length` syntax and may be framed differently by a proxy.
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(BodyError::Malformed);
+        }
+        let Ok(parsed) = value.parse::<usize>() else {
+            return Err(BodyError::Malformed);
+        };
+        match length {
+            // Equal duplicates come from header rewriting and frame the same
+            // message; a difference means the sender and this server disagree.
+            Some(previous) if previous != parsed => return Err(BodyError::Malformed),
+            _ => length = Some(parsed),
+        }
+    }
+
+    Ok(match length {
+        Some(length) => Framing::Length(length),
+        None => Framing::None,
+    })
+}
+
 /// Read the request body, collecting it when `keep` is true.
+///
+/// The framing is decided before anything is written or read: a malformed
+/// announcement must not be answered with `100 Continue`, and its bytes must
+/// not be left in the socket for the next request to parse.
 ///
 /// With `keep` false the bytes are read and thrown away in a fixed-size
 /// buffer, so a refusal can consume what the client is still sending without
@@ -626,41 +704,31 @@ fn read_body(
     keep: bool,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, BodyError> {
-    let lookup = |name: &str| {
-        headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    };
+    let framing = framing(headers)?;
 
-    if keep && lookup("expect").is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+    if keep && !matches!(framing, Framing::None) && expects_continue(headers) {
         writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         writer.flush()?;
     }
 
-    if let Some(encoding) = lookup("transfer-encoding")
-        && encoding.to_ascii_lowercase().contains("chunked")
-    {
-        return read_chunked_body(reader, keep, max_body_bytes);
+    match framing {
+        Framing::None => Ok(Vec::new()),
+        Framing::Chunked => read_chunked_body(reader, keep, max_body_bytes),
+        Framing::Length(length) => {
+            if length > max_body_bytes {
+                return Err(BodyError::TooLarge);
+            }
+
+            if !keep {
+                discard(reader, length)?;
+                return Ok(Vec::new());
+            }
+
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body)?;
+            Ok(body)
+        }
     }
-
-    let Some(length) = lookup("content-length").and_then(|value| value.parse::<usize>().ok())
-    else {
-        return Ok(Vec::new());
-    };
-
-    if length > max_body_bytes {
-        return Err(BodyError::TooLarge);
-    }
-
-    if !keep {
-        discard(reader, length)?;
-        return Ok(Vec::new());
-    }
-
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body)?;
-    Ok(body)
 }
 
 /// Read and throw away exactly `length` bytes.
@@ -902,6 +970,71 @@ mod tests {
         assert!(matches!(error, BodyError::TooLarge));
     }
 
+    /// The framing decision for a head written as name/value pairs.
+    fn framing_of(headers: &[(&str, &str)]) -> Result<Framing, BodyError> {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        framing(&headers)
+    }
+
+    #[test]
+    fn framing_decisions_are_table_driven() {
+        use Framing::{Chunked, Length, None as NoBody};
+
+        assert_eq!(framing_of(&[]).ok(), Some(NoBody));
+        assert_eq!(framing_of(&[("Content-Length", "5")]).ok(), Some(Length(5)));
+        assert_eq!(
+            framing_of(&[("Content-Length", "0")]).ok(),
+            Some(Length(0)),
+            "an explicit empty body is still a length"
+        );
+        assert_eq!(
+            framing_of(&[("content-length", "5"), ("Content-Length", "5")]).ok(),
+            Some(Length(5)),
+            "equal duplicates are accepted"
+        );
+        assert_eq!(
+            framing_of(&[("Content-Length", "5"), ("Content-Length", "05")]).ok(),
+            Some(Length(5)),
+            "equal values written differently still agree"
+        );
+        assert_eq!(
+            framing_of(&[("Transfer-Encoding", "chunked")]).ok(),
+            Some(Chunked)
+        );
+        assert_eq!(
+            framing_of(&[("Transfer-Encoding", "Chunked")]).ok(),
+            Some(Chunked),
+            "the coding name is case-insensitive"
+        );
+
+        for headers in [
+            vec![("Content-Length", "5"), ("Content-Length", "6")],
+            vec![("Content-Length", "abc")],
+            vec![("Content-Length", "")],
+            vec![("Content-Length", "-1")],
+            vec![("Content-Length", "+5")],
+            vec![("Content-Length", "5 5")],
+            vec![("Content-Length", "99999999999999999999999999")],
+            vec![("Content-Length", "5"), ("Transfer-Encoding", "chunked")],
+            vec![("Transfer-Encoding", "gzip, chunked")],
+            vec![("Transfer-Encoding", "chunked, gzip")],
+            vec![("Transfer-Encoding", "xchunked")],
+            vec![("Transfer-Encoding", "")],
+            vec![
+                ("Transfer-Encoding", "chunked"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+        ] {
+            assert!(
+                matches!(framing_of(&headers), Err(BodyError::Malformed)),
+                "{headers:?} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn chunked_checks_use_the_configured_limit() {
         let (mut client, server) = tcp_pair();
@@ -1010,6 +1143,58 @@ mod integration_tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    }
+
+    /// A head whose framing is refused answers one `400` and closes.
+    ///
+    /// The gate proceeds and the handler panics, so a `400` here can only come
+    /// from the framing decision. The request is followed by a complete second
+    /// request in the same write: the failure this guards against is the first
+    /// body's bytes being parsed as the next request line.
+    fn assert_framing_refused(head: &str) {
+        let gate = Arc::new(|_: &Request| GateDecision::Proceed { keep_body: true });
+        let handler = Arc::new(|_: Request| -> Response {
+            panic!("a request with malformed framing must not reach the handler")
+        });
+        let port = start_with_gate(gate, handler);
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\nGET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+
+        // Reading to `Ok(0)` is the close: a read that timed out instead would
+        // return an error here, and a second response would break the count.
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the connection closes after the refusal");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("malformed_body"), "{response}");
+        assert_eq!(
+            response.matches("HTTP/1.1 ").count(),
+            1,
+            "one refusal and then a close: {response}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_content_length_cannot_prefix_the_next_request() {
+        assert_framing_refused("Content-Length: abc");
+    }
+
+    #[test]
+    fn a_conflicting_content_length_is_refused() {
+        assert_framing_refused("Content-Length: 5\r\nContent-Length: 6");
+    }
+
+    #[test]
+    fn content_length_alongside_chunked_is_refused() {
+        assert_framing_refused("Content-Length: 5\r\nTransfer-Encoding: chunked");
     }
 
     #[test]
