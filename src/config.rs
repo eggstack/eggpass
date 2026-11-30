@@ -285,6 +285,10 @@ pub struct ServerLimits {
     pub idle_timeout_seconds: u64,
     /// How long a single write may stall, in seconds.
     pub write_timeout_seconds: u64,
+    /// How long the whole request head may take, from its first byte.
+    pub head_timeout_seconds: u64,
+    /// How long a body read may make no progress, in seconds.
+    pub body_stall_timeout_seconds: u64,
 }
 
 impl Default for ServerLimits {
@@ -294,6 +298,8 @@ impl Default for ServerLimits {
             max_body_bytes: crate::server::http::DEFAULT_MAX_BODY_BYTES,
             idle_timeout_seconds: crate::server::http::DEFAULT_IDLE_TIMEOUT.as_secs(),
             write_timeout_seconds: crate::server::http::DEFAULT_WRITE_TIMEOUT.as_secs(),
+            head_timeout_seconds: crate::server::http::DEFAULT_HEAD_TIMEOUT.as_secs(),
+            body_stall_timeout_seconds: crate::server::http::DEFAULT_BODY_STALL_TIMEOUT.as_secs(),
         }
     }
 }
@@ -428,6 +434,11 @@ max_connections = 256
 max_body_bytes = 33554432
 idle_timeout_seconds = 120
 write_timeout_seconds = 600
+# The head budget is absolute, counted from the head's first byte. The body
+# budget resets with every read that arrives, so a slow upload that keeps
+# sending still finishes.
+head_timeout_seconds = 60
+body_stall_timeout_seconds = 120
 
 # Optional EggPool integration. `ca` is a file path, never PEM contents.
 # Do not store tokens, API keys, private keys, or certificate PEM in this file.
@@ -578,6 +589,8 @@ struct RawServer {
     max_body_bytes: Option<i64>,
     idle_timeout_seconds: Option<u64>,
     write_timeout_seconds: Option<u64>,
+    head_timeout_seconds: Option<u64>,
+    body_stall_timeout_seconds: Option<u64>,
 }
 
 /// The raw shape of the `[providers]` tables.
@@ -755,6 +768,14 @@ impl Config {
             }
             if let Some(seconds) = server.write_timeout_seconds {
                 config.server.write_timeout_seconds = seconds;
+            }
+            // A zero budget would close a request the moment it arrived, so
+            // both are floored the way `max_connections` is.
+            if let Some(seconds) = server.head_timeout_seconds {
+                config.server.head_timeout_seconds = seconds.max(1);
+            }
+            if let Some(seconds) = server.body_stall_timeout_seconds {
+                config.server.body_stall_timeout_seconds = seconds.max(1);
             }
         }
 
@@ -1521,6 +1542,40 @@ mod tests {
         assert_eq!(
             config.server.max_body_bytes,
             crate::server::http::DEFAULT_MAX_BODY_BYTES
+        );
+    }
+
+    #[test]
+    fn request_deadlines_parse_and_never_reach_zero() {
+        let config = Config::parse(
+            "[server]\nhead_timeout_seconds = 5\nbody_stall_timeout_seconds = 7\n",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(config.server.head_timeout_seconds, 5);
+        assert_eq!(config.server.body_stall_timeout_seconds, 7);
+
+        // A zero budget would close a request the moment its first byte
+        // arrived, so parsing floors it like `max_connections`.
+        let zeroed = Config::parse(
+            "[server]\nhead_timeout_seconds = 0\nbody_stall_timeout_seconds = 0\n",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(zeroed.server.head_timeout_seconds, 1);
+        assert_eq!(zeroed.server.body_stall_timeout_seconds, 1);
+    }
+
+    #[test]
+    fn the_default_template_sets_the_request_deadlines() {
+        let config = Config::parse(DEFAULT_CONFIG_TOML, Path::new("config.toml")).unwrap();
+        assert_eq!(
+            config.server.head_timeout_seconds,
+            crate::server::http::DEFAULT_HEAD_TIMEOUT.as_secs()
+        );
+        assert_eq!(
+            config.server.body_stall_timeout_seconds,
+            crate::server::http::DEFAULT_BODY_STALL_TIMEOUT.as_secs()
         );
     }
 

@@ -865,6 +865,9 @@ body_seconds = 1800     # the ceiling on reading the response body
 max_connections = 256       # simultaneous connections; beyond it the server answers 503
 idle_timeout_seconds = 120  # how long a kept-alive connection may sit idle
 write_timeout_seconds = 600 # how long a single write may stall
+# The head budget is absolute; the body budget resets with every read.
+head_timeout_seconds = 60
+body_stall_timeout_seconds = 120
 
 [update]
 repository = "eggstack/eggpass"

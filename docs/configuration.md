@@ -31,6 +31,8 @@ max_connections = 256
 max_body_bytes = 33554432
 idle_timeout_seconds = 120
 write_timeout_seconds = 600
+head_timeout_seconds = 60
+body_stall_timeout_seconds = 120
 
 [update]
 repository = "eggstack/eggpass"
@@ -60,8 +62,10 @@ default_provider = "xai"
 | `log_level` | `info` | `error`, `warn`, `info`, or `debug`. |
 | `allow_privileged_port` | `false` | Must be `true` to use a port below 1024. |
 | `timeouts.*` | See example | Upstream connection, whole-request, and response-body time limits in seconds. |
-| `server.*` | See example | Local connection limit and idle/write timeouts. |
+| `server.*` | See example | Local connection limit, idle/write timeouts, and request read deadlines. |
 | `server.max_body_bytes` | `33554432` | Largest request body in bytes, including inline base64 media. Clamped to 1–256 MiB; a larger body answers `413 body_too_large`. |
+| `server.head_timeout_seconds` | `60` | Budget for the whole request head, counted from its first byte. A head that misses it is closed without a response. Clamped to at least 1. |
+| `server.body_stall_timeout_seconds` | `120` | How long a body read may make no progress before the connection is closed. Resets with every read that arrives, so a slow upload that keeps sending still finishes. Clamped to at least 1. |
 | `providers.*.enabled` | `true` | Disable a provider without deleting its stored credentials. Routing to a disabled provider will not serve requests. |
 | `providers.xai.upstream` | `api` | `api` uses `https://api.x.ai/v1`; `build` uses `https://cli-chat-proxy.grok.com/v1`. |
 | `routing.default_provider` | `xai` | Provider used when no model prefix matches. |

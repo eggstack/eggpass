@@ -194,6 +194,10 @@ impl Server {
                 Duration::from_secs(limits.idle_timeout_seconds),
                 Duration::from_secs(limits.write_timeout_seconds),
             )
+            .with_request_timeouts(
+                Duration::from_secs(limits.head_timeout_seconds),
+                Duration::from_secs(limits.body_stall_timeout_seconds),
+            )
             .with_max_body_bytes(limits.max_body_bytes);
 
         Ok(Arc::new(Server {
