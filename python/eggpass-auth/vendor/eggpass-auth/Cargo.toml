@@ -1,6 +1,6 @@
 [package]
 name = "eggpass-auth"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Async OAuth authentication flows for applications using Eggfetch"
@@ -14,7 +14,7 @@ include = ["/src", "/README.md", "/LICENSE", "/examples"]
 
 [dependencies]
 base64 = "0.23.1"
-eggfetch-core = { version = "0.4.0", default-features = false, features = ["native-http1", "tls-rustls"] }
+eggfetch-core = { version = "0.4.1", default-features = false, features = ["native-http1", "tls-rustls"] }
 form_urlencoded = "1.2.2"
 http = "1"
 http-body-util = "0.1"

@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "eggpass"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, local, OpenAI-compatible proxy for Grok and ChatGPT, authenticated with your own subscription over OAuth"
@@ -33,7 +33,7 @@ include = [
 ]
 
 [dependencies]
-eggpass-auth = { version = "0.1.1", path = "crates/eggpass-auth" }
+eggpass-auth = { version = "0.1.2", path = "crates/eggpass-auth" }
 base64 = "0.23.1"
 # Exact Eggress reverse-client wire/API line used by EggPool.
 eggress-protocol-reverse = "=1.0.12"

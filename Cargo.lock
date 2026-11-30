@@ -292,9 +292,9 @@ dependencies = [
 
 [[package]]
 name = "eggfetch-core"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db5ee3c2312c08942874fbc4b44d91c4ef674f19fb5e9d6edd1281c94225f65e"
+checksum = "0ce3da6bdaaeb29fc3f3f951f910429c5d83b5a9396b39da4f56292ec370dbe7"
 dependencies = [
  "base64",
  "bytes",
@@ -324,9 +324,9 @@ dependencies = [
 
 [[package]]
 name = "eggfetch-http-connect"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16ee2bb546c6c60c27e32779a75f1472ccd419a3472c88ab8f03721de2223f25"
+checksum = "a8aa27a14449e9760e7f2f3c6a8461cb296f4db4da43ddf1659f889cff54019b"
 dependencies = [
  "base64",
  "thiserror",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "eggpass"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64",
  "daemonize",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "eggpass-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "eggfetch-core",
