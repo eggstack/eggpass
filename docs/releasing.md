@@ -161,6 +161,13 @@ crates.io publication runs only after a human publishes a GitHub release for
 that exact tag. Publish the crate before the next Eggpass crates.io release
 that depends on it, so Cargo can resolve the dependency.
 
+The order is enforced, not advisory. Until the new `eggpass-auth` version is
+on crates.io, `cargo package --locked -p eggpass` cannot select a version
+for the requirement `eggpass-auth = "^X.Y.Z"`, because the packaged CLI must
+resolve the published crate rather than the path dependency. That failure
+means the order is wrong, not that the CLI is broken: release and publish
+`eggpass-auth` first, then run the CLI release checks again.
+
 ### Python distribution
 
 The Python package in `python/eggpass-auth` has its own version and uses the
