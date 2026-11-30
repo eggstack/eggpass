@@ -350,7 +350,10 @@ pub struct Config {
     /// Which upstream serves requests. Kept for the single-provider layout;
     /// `providers.xai.upstream` is the authority when it is set.
     pub upstream: Upstream,
-    /// Key clients must present. Empty means "accept anything".
+    /// Key clients must present. It is accepted alongside issued keys.
+    ///
+    /// When this is empty and the key store is empty, the server refuses every
+    /// request rather than accepting anything, and `eggpass run` will not start.
     pub api_key: String,
     /// Log verbosity.
     pub log_level: LogLevel,
