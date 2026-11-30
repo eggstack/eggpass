@@ -614,11 +614,11 @@ eggpass key revoke --all # revoke every key
    whenever the file changes underneath it, so `add` and `revoke` need no
    restart. The store has exactly one writer — this command — so the file is
    never contended.
-7. **Authentication is required when there is a key.** While the store is empty
-   and the config's `api_key` is empty, the endpoint accepts anything, which is
-   the safe default for a loopback socket. The moment a key exists, a key is
-   required. Revoking the last one puts the endpoint back to open, and the
-   command says so.
+7. **Authentication is required, and there is no open state.** A server with
+   neither an issued key nor a config `api_key` refuses every request with
+   `401 no_api_key`, and `eggpass run` will not start in that state. The moment
+   a key exists, a key is required. Revoking the last one closes the endpoint
+   again rather than opening it, and the command says so.
 8. **The config's `api_key` still works.** It is the older, hand-written way
    to set one key, and it is accepted alongside the issued ones. It is not
    removed, because a configuration file that suddenly stops parsing is worse
@@ -865,6 +865,9 @@ body_seconds = 1800     # the ceiling on reading the response body
 max_connections = 256       # simultaneous connections; beyond it the server answers 503
 idle_timeout_seconds = 120  # how long a kept-alive connection may sit idle
 write_timeout_seconds = 600 # how long a single write may stall
+# The head budget is absolute; the body budget resets with every read.
+head_timeout_seconds = 60
+body_stall_timeout_seconds = 120
 
 [update]
 repository = "eggstack/eggpass"

@@ -172,7 +172,7 @@ The config file's `api_key`, if set, remains accepted alongside issued keys. Rev
 eggpass edit
 ```
 
-Opens the config in `$EDITOR`, then `$VISUAL`, then `helix`, `vim`, or `nano`, falling back to `vi`. The config is validated after the editor exits.
+Opens the config in `$EDITOR`, then `$VISUAL`, then `helix`, `vim`, or `nano`, falling back to `vi`. A value may carry arguments — `EDITOR="code -w"` — which are split from the program and never run through a shell; an unbalanced quote is reported instead of being skipped. The config is validated after the editor exits.
 
 **Exit code:** `0` if the edited config is valid, `1` if the editor fails or validation fails.
 

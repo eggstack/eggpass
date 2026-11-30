@@ -227,6 +227,7 @@ settings, timeouts, and files on disk.
 | [Commands](docs/commands.md) | Command syntax, options, and effects |
 | [Client setup](docs/client-setup.md) | OpenAI SDK, OpenCode, Cline, Continue, and curl |
 | [Configuration](docs/configuration.md) | Config settings and files |
+| [EggPool](docs/eggpool.md) | Reverse-tunnel enrollment contract and security model |
 | [How it works](docs/how-it-works.md) | Routing, translation, authentication, and streaming |
 | [Updating](docs/updating.md) | Update verification and rollback |
 | [Troubleshooting](docs/troubleshooting.md) | Common errors and fixes |

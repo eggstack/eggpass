@@ -43,6 +43,21 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a single write may stall before the connection is dropped.
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How long the whole request head may take, measured from its first byte.
+///
+/// The idle timeout cannot bound this: it resets on every read, so a peer
+/// that keeps sending one byte at a time never trips it.
+pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a body read may make no progress before the connection is dropped.
+///
+/// This is a no-progress budget, not a total: a multi-megabyte upload on a slow
+/// link legitimately takes longer than any fixed total while still progressing.
+pub const DEFAULT_BODY_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The floor for a request deadline: zero would close every request on arrival.
+const MIN_TIMEOUT: Duration = Duration::from_millis(1);
+
 /// How many connections may be handled at once.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
@@ -169,6 +184,10 @@ pub struct HttpServer {
     idle_timeout: Duration,
     /// How long a single write may stall.
     write_timeout: Duration,
+    /// How long the whole request head may take, from its first byte.
+    head_timeout: Duration,
+    /// How long a body read may make no progress.
+    body_stall_timeout: Duration,
 }
 
 impl HttpServer {
@@ -182,6 +201,8 @@ impl HttpServer {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            head_timeout: DEFAULT_HEAD_TIMEOUT,
+            body_stall_timeout: DEFAULT_BODY_STALL_TIMEOUT,
         })
     }
 
@@ -201,6 +222,17 @@ impl HttpServer {
     /// Set the body cap without permitting a low or unbounded value.
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> HttpServer {
         self.max_body_bytes = max_body_bytes.clamp(MIN_BODY_LIMIT_BYTES, MAX_BODY_CEILING_BYTES);
+        self
+    }
+
+    /// Set how long a request head and a stalled body may take.
+    ///
+    /// The head budget is absolute, measured from the head's first byte; the
+    /// body budget is a no-progress budget that resets on every read, so a
+    /// slow but steady upload still finishes.
+    pub fn with_request_timeouts(mut self, head: Duration, body_stall: Duration) -> HttpServer {
+        self.head_timeout = head.max(MIN_TIMEOUT);
+        self.body_stall_timeout = body_stall.max(MIN_TIMEOUT);
         self
     }
 
@@ -249,18 +281,15 @@ impl HttpServer {
             let gate = Arc::clone(&gate);
             let handler = Arc::clone(&handler);
             let active = Arc::clone(&self.active);
-            let idle_timeout = self.idle_timeout;
-            let write_timeout = self.write_timeout;
-            let max_body_bytes = self.max_body_bytes;
+            let limits = ConnectionLimits {
+                max_body_bytes: self.max_body_bytes,
+                idle_timeout: self.idle_timeout,
+                write_timeout: self.write_timeout,
+                head_timeout: self.head_timeout,
+                body_stall_timeout: self.body_stall_timeout,
+            };
             std::thread::spawn(move || {
-                let _ = handle_connection(
-                    stream,
-                    gate,
-                    handler,
-                    idle_timeout,
-                    write_timeout,
-                    max_body_bytes,
-                );
+                let _ = handle_connection(stream, gate, handler, limits);
                 // The count drops only now: the response body has been
                 // written, so a stream that was cut short by a shutdown was
                 // still counted as in flight.
@@ -294,28 +323,40 @@ fn refuse(mut stream: TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The limits one connection is served within.
+#[derive(Debug, Clone, Copy)]
+struct ConnectionLimits {
+    /// The largest body accepted.
+    max_body_bytes: usize,
+    /// How long a kept-alive connection may sit idle before its first byte.
+    idle_timeout: Duration,
+    /// How long a single write may stall.
+    write_timeout: Duration,
+    /// How long the whole head may take, measured from its first byte.
+    head_timeout: Duration,
+    /// How long a body read may make no progress.
+    body_stall_timeout: Duration,
+}
+
 /// Handle one connection, serving requests until it is closed.
 fn handle_connection(
     stream: TcpStream,
     gate: Gate,
     handler: Handler,
-    idle_timeout: Duration,
-    write_timeout: Duration,
-    max_body_bytes: usize,
+    limits: ConnectionLimits,
 ) -> std::io::Result<()> {
     // Small responses should go out immediately.
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(write_timeout));
+    let _ = stream.set_write_timeout(Some(limits.write_timeout));
 
-    let mut reader = SocketReader::new(stream.try_clone()?);
+    let mut reader = SocketReader::new(stream.try_clone()?, limits.idle_timeout);
     let mut writer = stream;
 
     loop {
-        // A kept-alive connection may sit idle for a while; when it does, it
-        // is closed rather than holding a thread forever.
-        let _ = writer.set_read_timeout(Some(idle_timeout));
-
-        let request = match read_request(&mut reader, &mut writer, gate.as_ref(), max_body_bytes) {
+        // The reader arms its own budget before every read: `SO_RCVTIMEO`
+        // belongs to the socket, and the writer is a dup of it, so a value set
+        // here would be overwritten by the next body read anyway.
+        let request = match read_request(&mut reader, &mut writer, gate.as_ref(), &limits) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
             Err(err) if is_idle_timeout(&err) => return Ok(()),
@@ -348,19 +389,33 @@ struct SocketReader {
     stream: TcpStream,
     buffer: Vec<u8>,
     position: usize,
+    /// The read timeout applied before each read from the socket.
+    ///
+    /// `SO_RCVTIMEO` belongs to the socket rather than to this handle, and the
+    /// writer is a dup of the same socket. Arming it immediately before every
+    /// read is what keeps a head budget, a body stall budget, and the idle
+    /// timeout from overwriting each other.
+    read_timeout: Duration,
 }
 
 impl SocketReader {
-    fn new(stream: TcpStream) -> SocketReader {
+    fn new(stream: TcpStream, read_timeout: Duration) -> SocketReader {
         SocketReader {
             stream,
             buffer: Vec::new(),
             position: 0,
+            read_timeout,
         }
+    }
+
+    /// Use this budget for the next read.
+    fn arm(&mut self, read_timeout: Duration) {
+        self.read_timeout = read_timeout;
     }
 
     /// Read more bytes into the buffer. Returns the number of new bytes.
     fn fill(&mut self) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.read_timeout))?;
         let mut chunk = [0u8; 8192];
         let count = self.stream.read(&mut chunk)?;
         if count > 0 {
@@ -483,9 +538,9 @@ fn read_request(
     reader: &mut SocketReader,
     writer: &mut TcpStream,
     gate: &dyn Fn(&Request) -> GateDecision,
-    max_body_bytes: usize,
+    limits: &ConnectionLimits,
 ) -> std::io::Result<Option<Request>> {
-    let Some(head) = read_head(reader)? else {
+    let Some(head) = read_head(reader, limits)? else {
         return Ok(None);
     };
 
@@ -495,17 +550,17 @@ fn read_request(
         GateDecision::Refuse(refusal) => {
             write_response(writer, refusal, false)?;
             if !expects_continue(&request.headers) {
-                let _ = read_body(reader, writer, &request.headers, false, max_body_bytes);
+                let _ = read_body(reader, writer, &request.headers, false, limits);
             }
             return Ok(None);
         }
         GateDecision::Proceed { keep_body } => keep_body,
     };
 
-    match read_body(reader, writer, &request.headers, keep_body, max_body_bytes) {
+    match read_body(reader, writer, &request.headers, keep_body, limits) {
         Ok(body) => Ok(Some(Request { body, ..request })),
         Err(BodyError::TooLarge) => {
-            write_response(writer, payload_too_large(max_body_bytes), false)?;
+            write_response(writer, payload_too_large(limits.max_body_bytes), false)?;
             Ok(None)
         }
         Err(BodyError::Malformed) => {
@@ -573,7 +628,15 @@ fn payload_too_large(limit: usize) -> Response {
 }
 
 /// Read the request head, up to the blank line.
-fn read_head(reader: &mut SocketReader) -> std::io::Result<Option<Vec<u8>>> {
+///
+/// The idle timeout bounds the wait for the first byte. Once a byte has
+/// arrived, the head gets one absolute budget: the idle timeout alone resets on
+/// every read, so a peer that keeps dribbling never trips it.
+fn read_head(
+    reader: &mut SocketReader,
+    limits: &ConnectionLimits,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut deadline: Option<Instant> = None;
     loop {
         if let Some(index) = find_subslice(reader.pending(), b"\r\n\r\n") {
             let head = reader.pending()[..index + 4].to_vec();
@@ -591,6 +654,27 @@ fn read_head(reader: &mut SocketReader) -> std::io::Result<Option<Vec<u8>>> {
                 "the request head is too large",
             ));
         }
+
+        // The budget starts at the head's first byte. An idle keep-alive
+        // connection is still governed by the idle timeout, so a long-lived
+        // connection is not closed merely for sitting still.
+        if deadline.is_none() && !reader.pending().is_empty() {
+            deadline = Some(Instant::now() + limits.head_timeout);
+        }
+        let wait = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "the request head did not finish within its budget",
+                    ));
+                }
+                remaining
+            }
+            None => limits.idle_timeout,
+        };
+        reader.arm(wait);
 
         if reader.fill()? == 0 {
             if reader.pending().is_empty() {
@@ -614,7 +698,85 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// How a request body is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// The head announced no body.
+    None,
+    /// A body of exactly this many bytes.
+    Length(usize),
+    /// A chunked body.
+    Chunked,
+}
+
+/// Every value of a header, in the order the client sent them.
+fn all_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+/// Decide how the body is framed, or refuse a head this server cannot agree on.
+///
+/// Guessing here is what let an unread body prefix the next request: an
+/// unparseable `Content-Length` used to mean "no body", so its bytes were read
+/// as the next request line. A shape a proxy in front of this server could
+/// have framed differently is refused instead of resolved.
+fn framing(headers: &[(String, String)]) -> Result<Framing, BodyError> {
+    let lengths = all_values(headers, "content-length");
+    let encodings = all_values(headers, "transfer-encoding");
+
+    // A proxy may have honoured either header. The server cannot tell which,
+    // so it must not pick one.
+    if !encodings.is_empty() && !lengths.is_empty() {
+        return Err(BodyError::Malformed);
+    }
+
+    if !encodings.is_empty() {
+        // RFC 9112 §6.1: combine the field lines, in order, into one list.
+        let combined = encodings.join(",");
+        let mut codings = combined.split(',').map(str::trim);
+        let only = codings.next().unwrap_or_default();
+        // The only framing implemented here is a single `chunked`. This also
+        // rejects `xchunked`, `gzip, chunked`, and an empty list.
+        if codings.next().is_some() || !only.eq_ignore_ascii_case("chunked") {
+            return Err(BodyError::Malformed);
+        }
+        return Ok(Framing::Chunked);
+    }
+
+    let mut length = None;
+    for value in &lengths {
+        // `str::parse` would accept a leading `+`, which is not
+        // `Content-Length` syntax and may be framed differently by a proxy.
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(BodyError::Malformed);
+        }
+        let Ok(parsed) = value.parse::<usize>() else {
+            return Err(BodyError::Malformed);
+        };
+        match length {
+            // Equal duplicates come from header rewriting and frame the same
+            // message; a difference means the sender and this server disagree.
+            Some(previous) if previous != parsed => return Err(BodyError::Malformed),
+            _ => length = Some(parsed),
+        }
+    }
+
+    Ok(match length {
+        Some(length) => Framing::Length(length),
+        None => Framing::None,
+    })
+}
+
 /// Read the request body, collecting it when `keep` is true.
+///
+/// The framing is decided before anything is written or read: a malformed
+/// announcement must not be answered with `100 Continue`, and its bytes must
+/// not be left in the socket for the next request to parse.
 ///
 /// With `keep` false the bytes are read and thrown away in a fixed-size
 /// buffer, so a refusal can consume what the client is still sending without
@@ -624,43 +786,56 @@ fn read_body(
     writer: &mut TcpStream,
     headers: &[(String, String)],
     keep: bool,
-    max_body_bytes: usize,
+    limits: &ConnectionLimits,
 ) -> Result<Vec<u8>, BodyError> {
-    let lookup = |name: &str| {
-        headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    };
+    let framing = framing(headers)?;
 
-    if keep && lookup("expect").is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+    if keep && !matches!(framing, Framing::None) && expects_continue(headers) {
         writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         writer.flush()?;
     }
 
-    if let Some(encoding) = lookup("transfer-encoding")
-        && encoding.to_ascii_lowercase().contains("chunked")
-    {
-        return read_chunked_body(reader, keep, max_body_bytes);
+    match framing {
+        Framing::None => Ok(Vec::new()),
+        Framing::Chunked => {
+            reader.arm(limits.body_stall_timeout);
+            read_chunked_body(reader, keep, limits.max_body_bytes)
+        }
+        Framing::Length(length) => {
+            if length > limits.max_body_bytes {
+                return Err(BodyError::TooLarge);
+            }
+
+            reader.arm(limits.body_stall_timeout);
+            if !keep {
+                discard(reader, length)?;
+                return Ok(Vec::new());
+            }
+
+            read_exact_incremental(reader, length)
+        }
     }
+}
 
-    let Some(length) = lookup("content-length").and_then(|value| value.parse::<usize>().ok())
-    else {
-        return Ok(Vec::new());
-    };
-
-    if length > max_body_bytes {
-        return Err(BodyError::TooLarge);
+/// Read exactly `length` bytes, growing with the bytes that arrive.
+///
+/// A declared length is not a reason to reserve that much before any of it has
+/// been sent, so the buffer follows the received bytes rather than the
+/// announcement. `read_to_end` reports success at a short end-of-file, so the
+/// length is checked rather than assumed.
+fn read_exact_incremental(reader: &mut SocketReader, length: usize) -> Result<Vec<u8>, BodyError> {
+    let mut bytes = Vec::with_capacity(length.min(64 * 1024));
+    reader
+        .by_ref()
+        .take(length as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != length {
+        return Err(BodyError::from(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "the request body ended before its declared length",
+        )));
     }
-
-    if !keep {
-        discard(reader, length)?;
-        return Ok(Vec::new());
-    }
-
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body)?;
-    Ok(body)
+    Ok(bytes)
 }
 
 /// Read and throw away exactly `length` bytes.
@@ -711,9 +886,17 @@ fn read_chunked_body(
         }
 
         if keep {
-            let mut chunk = vec![0u8; size];
-            reader.read_exact(&mut chunk)?;
-            body.extend_from_slice(&chunk);
+            // Append from the socket rather than reserving the declared size:
+            // a chunk header is a claim, and the bytes may never arrive.
+            let before = body.len();
+            reader.by_ref().take(size as u64).read_to_end(&mut body)?;
+            if body.len() - before != size {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "a chunk ended before its declared size",
+                )
+                .into());
+            }
         } else {
             discard(reader, size)?;
         }
@@ -887,26 +1070,103 @@ mod tests {
         assert!(body.contains("body_too_large"), "{body}");
     }
 
+    /// Limits for a unit test that only cares about one of them.
+    fn test_limits(max_body_bytes: usize) -> ConnectionLimits {
+        ConnectionLimits {
+            max_body_bytes,
+            idle_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+            head_timeout: Duration::from_secs(5),
+            body_stall_timeout: Duration::from_secs(5),
+        }
+    }
+
     #[test]
     fn content_length_checks_use_the_configured_limit() {
         let (mut writer, server) = tcp_pair();
-        let mut reader = SocketReader::new(server);
+        let limits = test_limits(8);
+        let mut reader = SocketReader::new(server, Duration::from_secs(5));
         let error = read_body(
             &mut reader,
             &mut writer,
             &[("content-length".to_string(), "9".to_string())],
             true,
-            8,
+            &limits,
         )
         .unwrap_err();
         assert!(matches!(error, BodyError::TooLarge));
+    }
+
+    /// The framing decision for a head written as name/value pairs.
+    fn framing_of(headers: &[(&str, &str)]) -> Result<Framing, BodyError> {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        framing(&headers)
+    }
+
+    #[test]
+    fn framing_decisions_are_table_driven() {
+        use Framing::{Chunked, Length, None as NoBody};
+
+        assert_eq!(framing_of(&[]).ok(), Some(NoBody));
+        assert_eq!(framing_of(&[("Content-Length", "5")]).ok(), Some(Length(5)));
+        assert_eq!(
+            framing_of(&[("Content-Length", "0")]).ok(),
+            Some(Length(0)),
+            "an explicit empty body is still a length"
+        );
+        assert_eq!(
+            framing_of(&[("content-length", "5"), ("Content-Length", "5")]).ok(),
+            Some(Length(5)),
+            "equal duplicates are accepted"
+        );
+        assert_eq!(
+            framing_of(&[("Content-Length", "5"), ("Content-Length", "05")]).ok(),
+            Some(Length(5)),
+            "equal values written differently still agree"
+        );
+        assert_eq!(
+            framing_of(&[("Transfer-Encoding", "chunked")]).ok(),
+            Some(Chunked)
+        );
+        assert_eq!(
+            framing_of(&[("Transfer-Encoding", "Chunked")]).ok(),
+            Some(Chunked),
+            "the coding name is case-insensitive"
+        );
+
+        for headers in [
+            vec![("Content-Length", "5"), ("Content-Length", "6")],
+            vec![("Content-Length", "abc")],
+            vec![("Content-Length", "")],
+            vec![("Content-Length", "-1")],
+            vec![("Content-Length", "+5")],
+            vec![("Content-Length", "5 5")],
+            vec![("Content-Length", "99999999999999999999999999")],
+            vec![("Content-Length", "5"), ("Transfer-Encoding", "chunked")],
+            vec![("Transfer-Encoding", "gzip, chunked")],
+            vec![("Transfer-Encoding", "chunked, gzip")],
+            vec![("Transfer-Encoding", "xchunked")],
+            vec![("Transfer-Encoding", "")],
+            vec![
+                ("Transfer-Encoding", "chunked"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+        ] {
+            assert!(
+                matches!(framing_of(&headers), Err(BodyError::Malformed)),
+                "{headers:?} must be refused"
+            );
+        }
     }
 
     #[test]
     fn chunked_checks_use_the_configured_limit() {
         let (mut client, server) = tcp_pair();
         client.write_all(b"9\r\n").unwrap();
-        let mut reader = SocketReader::new(server);
+        let mut reader = SocketReader::new(server, Duration::from_secs(5));
         let error = read_chunked_body(&mut reader, true, 8).unwrap_err();
         assert!(matches!(error, BodyError::TooLarge));
     }
@@ -1010,6 +1270,58 @@ mod integration_tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    }
+
+    /// A head whose framing is refused answers one `400` and closes.
+    ///
+    /// The gate proceeds and the handler panics, so a `400` here can only come
+    /// from the framing decision. The request is followed by a complete second
+    /// request in the same write: the failure this guards against is the first
+    /// body's bytes being parsed as the next request line.
+    fn assert_framing_refused(head: &str) {
+        let gate = Arc::new(|_: &Request| GateDecision::Proceed { keep_body: true });
+        let handler = Arc::new(|_: Request| -> Response {
+            panic!("a request with malformed framing must not reach the handler")
+        });
+        let port = start_with_gate(gate, handler);
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\nGET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+
+        // Reading to `Ok(0)` is the close: a read that timed out instead would
+        // return an error here, and a second response would break the count.
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the connection closes after the refusal");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("malformed_body"), "{response}");
+        assert_eq!(
+            response.matches("HTTP/1.1 ").count(),
+            1,
+            "one refusal and then a close: {response}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_content_length_cannot_prefix_the_next_request() {
+        assert_framing_refused("Content-Length: abc");
+    }
+
+    #[test]
+    fn a_conflicting_content_length_is_refused() {
+        assert_framing_refused("Content-Length: 5\r\nContent-Length: 6");
+    }
+
+    #[test]
+    fn content_length_alongside_chunked_is_refused() {
+        assert_framing_refused("Content-Length: 5\r\nTransfer-Encoding: chunked");
     }
 
     #[test]
@@ -1161,6 +1473,112 @@ mod integration_tests {
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
         assert!(!response.contains("malformed_body"), "{response}");
         assert_eq!(probe_health(port), 200);
+    }
+
+    /// Start a server with explicit request deadlines.
+    fn start_with_timeouts(handler: Handler, head: Duration, body_stall: Duration) -> u16 {
+        let gate: Gate = Arc::new(|_: &Request| GateDecision::Proceed { keep_body: true });
+        let server = Arc::new(
+            HttpServer::bind("127.0.0.1:0")
+                .unwrap()
+                .with_request_timeouts(head, body_stall),
+        );
+        let port = server.local_addr().unwrap().port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let running = Arc::clone(&server);
+        std::thread::spawn(move || running.serve(shutdown, gate, handler));
+        std::thread::sleep(Duration::from_millis(50));
+        port
+    }
+
+    #[test]
+    fn a_stalled_head_is_closed_at_the_head_deadline() {
+        let port = start_with_timeouts(
+            Arc::new(|_: Request| Response::json(200, "{}")),
+            Duration::from_millis(150),
+            Duration::from_secs(5),
+        );
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // A request line and one header, then silence: the head never reaches
+        // its blank line, and no single read blocks long enough for the idle
+        // timeout to be what closes it.
+        write!(stream, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n").unwrap();
+
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the server closes a stalled head");
+        assert!(
+            response.is_empty(),
+            "a stalled head must not be answered: {response}"
+        );
+    }
+
+    #[test]
+    fn a_stalled_body_is_closed_at_the_stall_deadline() {
+        let port = start_with_timeouts(
+            Arc::new(|_: Request| Response::json(200, "{}")),
+            Duration::from_secs(5),
+            Duration::from_millis(150),
+        );
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nX"
+        )
+        .unwrap();
+
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the server closes a stalled body");
+        assert!(
+            response.is_empty(),
+            "a stalled body must not be answered: {response}"
+        );
+    }
+
+    #[test]
+    fn a_slow_but_progressing_body_is_accepted() {
+        // The head budget is far shorter than the body takes in total: only a
+        // no-progress budget lets this through. A total body deadline would
+        // fail here, which is why there is not one.
+        let port = start_with_timeouts(
+            Arc::new(|request: Request| {
+                Response::json(200, format!("{{\"len\":{}}}", request.body.len()))
+            }),
+            Duration::from_millis(100),
+            Duration::from_millis(400),
+        );
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 12\r\n\r\n"
+        )
+        .unwrap();
+        // Six writes 150 ms apart: 900 ms in total, nine times the head
+        // budget, with no gap longer than the 400 ms body budget.
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(150));
+            stream.write_all(b"ab").unwrap();
+            stream.flush().unwrap();
+        }
+
+        let response = read_response(&mut stream);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"len\":12"), "{response}");
     }
 
     #[test]

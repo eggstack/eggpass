@@ -4,7 +4,7 @@ Notable changes to eggpass are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.4] - 2026-11-30
 
 ### Added
 
@@ -17,6 +17,9 @@ Notable changes to eggpass are listed here. The format follows
 - Carry request fields with a mechanical Responses equivalent, including
   `response_format` to `text.format`, and pass Responses-native tools through.
 - Add an optional `server.max_body_bytes` setting, defaulting to 32 MiB.
+- Add `server.head_timeout_seconds` and `server.body_stall_timeout_seconds`,
+  defaulting to 60 and 120 seconds, so a request that stalls part-way through
+  its head or body is closed.
 - Add probe-gated routing for native media endpoints. A route is enabled only
   after `eggpass probe media` records a provider-side success for it, so an
   unprobed path still answers `404`.
@@ -43,6 +46,10 @@ Notable changes to eggpass are listed here. The format follows
   `user`.
 - Answer a chat or Responses request without a readable `model` with
   `400 missing_model` instead of routing it to the default provider.
+- Split `EDITOR` and `VISUAL` into a program and its arguments, so values such
+  as `code --wait` and `vim -f` launch the editor that was named.
+- Resolve one `eggfetch-core` 0.4.1 across the CLI, `eggpass-auth` and the
+  Python bindings instead of mixing the lines the updater pulls in.
 
 ### Fixed
 
@@ -51,6 +58,27 @@ Notable changes to eggpass are listed here. The format follows
 - Fail an answer or stream whose content cannot be expressed in the Chat
   Completions shape with `unmappable_output_item` instead of empty content.
 - Name the limit and the inline-media cause in the `413` response.
+- Refuse a request whose body framing is ambiguous instead of guessing. An
+  unparseable `Content-Length` used to mean "no body", so its bytes were read
+  as the next request line and could carry a second request past the gate.
+- Close a request that stalls part-way through its head or body. The idle
+  timeout reset on every read, so a peer sending one byte at a time was never
+  closed: the head now has one absolute budget measured from its first byte,
+  and a body has a no-progress budget that leaves a slow upload alone.
+- Grow a body buffer with the bytes that arrive rather than reserving the
+  announced length before any of it has been sent, and reject a body that
+  ends early instead of accepting a truncated one.
+
+### Security
+
+- Pin every third-party action in the three publish workflows to the commit
+  its tag pointed at, so a moved tag cannot change what a release runs.
+
+### Notes
+
+- The server has no unauthenticated state. With neither an issued key nor a
+  config `api_key` it refuses every request with `401 no_api_key`, and the
+  documentation now says so instead of describing an open loopback endpoint.
 
 ## [0.1.3] - 2026-11-22
 
@@ -162,7 +190,8 @@ First release of the local OpenAI-compatible proxy for Grok and ChatGPT.
 - The project was renamed from `grokproxy` to `eggpass`. Existing data is
   copied to `~/.config/eggpass`; the old directory is left in place.
 
-[Unreleased]: https://github.com/eggstack/eggpass/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/eggstack/eggpass/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/eggstack/eggpass/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/eggstack/eggpass/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/eggstack/eggpass/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/eggstack/eggpass/compare/v0.1.0...v0.1.1
