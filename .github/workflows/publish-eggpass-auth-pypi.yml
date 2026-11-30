@@ -26,11 +26,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
 
-      - uses: actions/setup-python@v6
+      - uses: "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1"
         with:
           python-version: "3.11"
 
@@ -104,11 +104,11 @@ jobs:
             manylinux: "off"
             interpreter: python
     steps:
-      - uses: actions/checkout@v4
+      - uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
 
-      - uses: actions/setup-python@v6
+      - uses: "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1"
         with:
           python-version: "3.11"
 
@@ -117,7 +117,7 @@ jobs:
         working-directory: python/eggpass-auth
 
       - name: Build stable-ABI wheel
-        uses: PyO3/maturin-action@v1
+        uses: "PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b"
         with:
           maturin-version: v1.16.0
           manylinux: ${{ matrix.platform.manylinux }}
@@ -126,7 +126,7 @@ jobs:
             --out dist
           working-directory: python/eggpass-auth
 
-      - uses: actions/upload-artifact@v4
+      - uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
         with:
           name: python-dist-${{ matrix.platform.name }}
           path: python/eggpass-auth/dist/*.whl
@@ -138,11 +138,11 @@ jobs:
     needs: verify-source
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
 
-      - uses: actions/setup-python@v6
+      - uses: "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1"
         with:
           python-version: "3.11"
 
@@ -162,7 +162,7 @@ jobs:
         run: maturin sdist --out dist
         working-directory: python/eggpass-auth
 
-      - uses: actions/upload-artifact@v4
+      - uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
         with:
           name: python-dist-sdist
           path: python/eggpass-auth/dist/*.tar.gz
@@ -174,11 +174,11 @@ jobs:
     needs: [verify-source, build-wheels, build-sdist]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/setup-python@v6
+      - uses: "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1"
         with:
           python-version: "3.11"
 
-      - uses: actions/download-artifact@v4
+      - uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
           pattern: python-dist-*
           path: dist
@@ -295,7 +295,7 @@ jobs:
           print(f"Validated {len(wheels)} wheels and {sdist.name}")
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
         with:
           name: verified-distributions
           path: dist/*
@@ -315,12 +315,12 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
           name: verified-distributions
           path: dist
 
       - name: Publish with PyPI Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
         with:
           packages-dir: dist
