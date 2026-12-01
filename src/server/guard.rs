@@ -1,34 +1,19 @@
-//! The authority guard.
-//!
-//! A loopback HTTP server is reachable from a web page, and a page can make
-//! its own name resolve to `127.0.0.1` — DNS rebinding — at which point the
-//! request it sends here is same-origin and it can read the answer. The clue
-//! is the `Host` header: a rebound request carries the attacker's name, not
-//! one of ours.
-//!
-//! The client key is the real boundary — `eggpass run` refuses to start
-//! without one, so a rebound page cannot authenticate. This guard is the
-//! second lock: it keeps a future regression, or a proxy that forwards a
-//! foreign `Host`, from turning the server into a same-origin endpoint again.
-//!
-//! On a non-loopback bind the check is skipped. The names a LAN address is
-//! reachable by are not knowable from the configuration, and a key is
-//! mandatory there anyway.
+//! Loopback listeners can be reached through DNS rebinding with a foreign `Host`.
+//! The API key is the authentication boundary; this guard is a second check
+//! against regressions or proxies forwarding foreign hosts.
+//! Non-loopback binds skip this check because reachable names cannot be enumerated;
+//! keys are mandatory there.
 
 use super::{Request, Response};
 
-/// Refuse a request whose `Host` is not one this server answers to.
-///
-/// Returns `None` when the request is acceptable, or a `421` response when it
-/// is not. The body names the expected authority and never echoes the one
-/// that arrived: the value is attacker-controlled.
+/// Reject a foreign `Host` on loopback. Refusals name the expected authority,
+/// never the attacker-controlled value.
 pub fn check(request: &Request, bound_host: &str, port: u16) -> Option<Response> {
     if !crate::config::is_loopback_host(bound_host) {
         return None;
     }
 
-    // HTTP/1.0 clients may omit `Host`, and a browser always sends it. There
-    // is nothing to rebind without it.
+    // HTTP/1.0 may omit `Host`; without it there is no authority to rebind.
     let value = request.header("host")?;
 
     let allowed = authority_host(value).is_some_and(|host| is_allowed(&host, bound_host));
@@ -48,10 +33,7 @@ pub fn check(request: &Request, bound_host: &str, port: u16) -> Option<Response>
     ))
 }
 
-/// The host component of a `Host` header, normalised.
-///
-/// Returns `None` for an authority that cannot be understood — a bare IPv6
-/// literal without brackets, a port that is not a number, or an empty value.
+/// Normalize a `Host` authority, or return `None` for malformed values such as bare IPv6.
 fn authority_host(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -81,7 +63,6 @@ fn authority_host(value: &str) -> Option<String> {
                 }
                 host.to_string()
             }
-            // An unbracketed IPv6 literal is not a valid authority.
             _ => return None,
         }
     };
@@ -93,7 +74,6 @@ fn authority_host(value: &str) -> Option<String> {
     if host.is_empty() { None } else { Some(host) }
 }
 
-/// Whether an authority's host is one a loopback bind answers to.
 fn is_allowed(host: &str, bound_host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
         // Browsers force `.localhost` to loopback and an attacker cannot serve
@@ -102,7 +82,6 @@ fn is_allowed(host: &str, bound_host: &str) -> bool {
         || host == bound_host
 }
 
-/// The authority to put in the refusal message and in documentation.
 fn url_authority(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")

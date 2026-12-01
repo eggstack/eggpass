@@ -1,12 +1,3 @@
-//! Integration tests: the proxy in front of a stub upstream.
-//!
-//! Nothing here touches the network. A stub upstream is started on loopback,
-//! the proxy is pointed at it, and the tests assert what the upstream saw and
-//! what the client got back.
-//!
-//! The stub is written directly against a socket rather than with an HTTP
-//! library, so the tests do not depend on our own server being correct.
-
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -28,7 +19,6 @@ use crate::server::{ProviderHandle, Server, ServerContext};
 use crate::timeutil;
 use crate::upstream::UpstreamClient;
 
-/// A request the stub upstream received.
 #[derive(Debug, Clone)]
 struct Recorded {
     method: String,
@@ -46,7 +36,6 @@ impl Recorded {
     }
 }
 
-/// What the stub upstream should answer.
 enum Reply {
     Body {
         status: u16,
@@ -70,7 +59,6 @@ impl Reply {
     }
 }
 
-/// A stub upstream listening on loopback.
 struct Stub {
     port: u16,
     recorded: Arc<Mutex<Vec<Recorded>>>,
@@ -107,7 +95,6 @@ impl Stub {
     }
 }
 
-/// Serve one request on the stub.
 fn serve_stub(
     mut stream: std::net::TcpStream,
     sink: Arc<Mutex<Vec<Recorded>>>,
@@ -115,7 +102,7 @@ fn serve_stub(
 ) -> std::io::Result<()> {
     let mut reader = std::io::BufReader::new(stream.try_clone()?);
 
-    // Read the request head, keeping any body bytes that arrived with it.
+    // Keep body bytes that arrive with the request head.
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];
     let head_end = loop {
@@ -147,7 +134,6 @@ fn serve_stub(
         }
     }
 
-    // Read the body.
     let length = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
@@ -189,8 +175,7 @@ fn serve_stub(
             content_type,
             chunks,
         } => {
-            // An empty content type means "send no Content-Type header",
-            // which is what `api.openai.com` does with a streamed response.
+            // Empty content type omits the header, matching streamed api.openai.com responses.
             let content_type_line = if content_type.is_empty() {
                 String::new()
             } else {
@@ -216,14 +201,10 @@ fn serve_stub(
     Ok(())
 }
 
-/// The proxy, running in front of a stub upstream.
 struct Harness {
     port: u16,
-    /// The keys the proxy accepts, so a test can issue one.
     keys: Arc<crate::keys::KeyStore>,
-    /// The status of the last inference the proxy served.
     inferences: Arc<crate::inference::InferenceState>,
-    /// The provider the harness serves.
     provider: ProviderId,
     usage_calls: Arc<AtomicUsize>,
     _directory: tempfile::TempDir,
@@ -234,16 +215,11 @@ impl Harness {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
-    /// The status of the last inference the proxy served.
     fn last_inference(&self) -> Option<u16> {
         self.inferences.snapshot().get(&self.provider).copied()
     }
 }
 
-/// The x.ai provider, pointed at the stub upstream.
-///
-/// The spec is written out here rather than derived from the configuration, so
-/// the test exercises the proxy rather than the configuration loader.
 fn stub_spec(stub: &Stub) -> ProviderSpec {
     ProviderSpec {
         id: ProviderId::Xai,
@@ -272,11 +248,7 @@ fn stub_spec(stub: &Stub) -> ProviderSpec {
     }
 }
 
-/// A ChatGPT-shaped provider: Responses only, and a stream is mandatory.
-///
-/// This is the shape that matters for the `Content-Type` bug: OpenAI answers a
-/// streamed request with **no `Content-Type` header at all**, so the proxy
-/// cannot rely on the header to know it is looking at an event stream.
+/// ChatGPT forces streaming, and streamed Responses may omit `Content-Type`.
 fn chatgpt_stub_spec(stub: &Stub) -> ProviderSpec {
     ProviderSpec {
         id: ProviderId::OpenAi,
@@ -310,18 +282,10 @@ fn chatgpt_stub_spec(stub: &Stub) -> ProviderSpec {
     }
 }
 
-/// Start a proxy in front of a stub upstream.
-///
-/// The stub upstream is also the OAuth issuer, so a refresh can be exercised
-/// without the network.
 fn harness(stub: &Stub, api_key: &str, access_token: &str) -> Harness {
     harness_with_spec(stub, api_key, access_token, stub_spec(stub))
 }
 
-/// Start a proxy in front of a stub upstream, with an explicit provider spec.
-///
-/// The spec is written out here rather than derived from the configuration, so
-/// the test exercises the proxy rather than the configuration loader.
 fn harness_with_spec(
     stub: &Stub,
     api_key: &str,
@@ -331,8 +295,6 @@ fn harness_with_spec(
     harness_with_specs(api_key, vec![(stub, spec, Some(access_token))])
 }
 
-/// Start a proxy with several provider fixtures. A missing access token leaves
-/// that configured provider unsigned, so catalogue tests can prove it is skipped.
 fn harness_with_specs(
     api_key: &str,
     fixtures: Vec<(&Stub, ProviderSpec, Option<&str>)>,
@@ -449,7 +411,6 @@ fn harness_with_specs(
     }
 }
 
-/// An HTTP agent that returns error responses instead of failing.
 fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -458,7 +419,6 @@ fn agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-/// Read a response body as JSON.
 fn read_json_body(response: ureq::http::Response<ureq::Body>) -> serde_json::Value {
     let text = response.into_body().read_to_string().expect("body text");
     serde_json::from_str(&text).expect("json body")
@@ -580,7 +540,6 @@ fn the_last_inference_is_served() {
     });
     let harness = harness(&stub, "secret-key", "grok-token");
 
-    // Before any inference there is nothing to say.
     let response = agent()
         .get(harness.url("/v1/last-inference"))
         .call()
@@ -607,7 +566,7 @@ fn the_last_inference_is_served() {
 #[test]
 fn the_last_inference_needs_no_key() {
     // The local command that reads it holds no key material, so the route is
-    // open — like `/health`, and no more.
+    // open, like `/health`, and no more.
     let stub = Stub::start(|_| Reply::json(404, "{}"));
     let harness = harness(&stub, "secret-key", "grok-token");
 
@@ -639,7 +598,6 @@ fn the_clients_credentials_never_reach_the_upstream() {
     assert_eq!(upstream.method, "POST");
     assert!(upstream.body.contains("grok-4.7"), "{}", upstream.body);
 
-    // Our token replaced the client's, and the client's key is gone.
     assert_eq!(upstream.header("Authorization"), Some("Bearer grok-token"));
     assert_eq!(upstream.header("X-Api-Key"), None);
     assert_eq!(upstream.header("X-Forwarded-For"), None);
@@ -698,12 +656,11 @@ fn a_streaming_response_arrives_incrementally() {
     let total = start.elapsed();
     let first = first_chunk_at.expect("at least one chunk");
 
-    // The first chunk must not have waited for the whole stream.
+    // Flush each stream chunk so clients do not wait for the full response.
     assert!(
         first < Duration::from_millis(400),
         "the first chunk took {first:?}, which suggests the response was buffered"
     );
-    // And the whole stream must have taken at least as long as its pauses.
     assert!(
         total >= Duration::from_millis(900),
         "the stream took only {total:?}, which suggests it was not streamed"
@@ -764,7 +721,6 @@ fn the_configured_key_is_required() {
     let stub = Stub::start(|_| Reply::json(200, r#"{"ok":true}"#));
     let harness = harness(&stub, "secret-key", "grok-token");
 
-    // Without a key.
     let response = agent()
         .post(harness.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
@@ -775,7 +731,6 @@ fn the_configured_key_is_required() {
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert!(body["error"]["message"].is_string());
 
-    // With the key as a bearer token.
     let response = agent()
         .post(harness.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
@@ -784,7 +739,7 @@ fn the_configured_key_is_required() {
         .expect("the proxy answers");
     assert_eq!(response.status().as_u16(), 200);
 
-    // And the upstream never saw the client's key.
+    // The upstream never saw the client's key.
     let requests = stub.requests();
     assert_eq!(requests[0].header("X-Api-Key"), None);
     assert_eq!(
@@ -799,7 +754,6 @@ fn an_issued_key_is_required_once_one_exists() {
     let harness = harness(&stub, "", "grok-token");
     let (_, plain) = harness.keys.add(None).expect("a key is issued");
 
-    // Without a key.
     let response = agent()
         .post(harness.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
@@ -807,7 +761,6 @@ fn an_issued_key_is_required_once_one_exists() {
         .expect("the proxy answers");
     assert_eq!(response.status().as_u16(), 401);
 
-    // With the key we issued.
     let response = agent()
         .post(harness.url("/v1/chat/completions"))
         .header("Content-Type", "application/json")
@@ -868,8 +821,7 @@ fn the_health_endpoint_needs_no_key() {
 
 #[test]
 fn a_known_endpoint_with_the_wrong_method_answers_405() {
-    // `404` would say the endpoint does not exist, and send the user looking
-    // for a typo. It exists; it takes a different method.
+    // The endpoint exists, so a different method must receive 405 rather than 404.
     let stub = Stub::start(|_| Reply::json(404, "{}"));
     let harness = harness(&stub, "secret-key", "grok-token");
 
@@ -882,8 +834,7 @@ fn a_known_endpoint_with_the_wrong_method_answers_405() {
             .expect("the proxy answers");
 
         assert_eq!(response.status().as_u16(), 405, "POST {path}");
-        // RFC 9110 requires the header on a 405, so a client can correct
-        // itself without being told twice.
+        // RFC 9110 requires `Allow` on 405 so clients can correct the method.
         assert_eq!(
             response
                 .headers()
@@ -984,8 +935,6 @@ fn the_model_list_comes_from_the_upstream() {
         .map(|model| model["id"].as_str().expect("model id"))
         .collect();
 
-    // The catalogue is exactly what the provider advertises. There is no
-    // compiled-in list of model names to pad it with.
     assert_eq!(ids, vec!["grok-4.7"]);
 }
 
@@ -1018,8 +967,7 @@ fn reasoning_levels_are_visible_on_merged_and_single_model_routes() {
         }
     });
 
-    // Deliberately insert providers in reverse precedence order. The merged
-    // catalogue must still use ProviderId::all's stable ordering.
+    // Provider precedence must remain stable despite reverse fixture insertion order.
     let harness = harness_with_specs(
         "secret-key",
         vec![
@@ -1079,8 +1027,7 @@ fn reasoning_levels_are_visible_on_merged_and_single_model_routes() {
     assert_eq!(chatgpt["default_reasoning_level"], "minimal");
     assert!(chatgpt.get("base_instructions").is_none());
 
-    // XAI is the stable first provider, so its native record wins a duplicate
-    // ID even though the fixtures were inserted in the opposite order.
+    // XAI must win a duplicate ID despite reverse fixture insertion order.
     let shared = data
         .iter()
         .find(|model| model["id"] == "shared-model")
@@ -1314,9 +1261,7 @@ fn keep_alive_connections_serve_more_than_one_request() {
 
 #[test]
 fn the_upstream_headers_reach_a_streaming_client() {
-    // A streaming client used to see nothing but the event stream: the
-    // upstream's rate-limit headers were thrown away, so the budget was
-    // invisible to exactly the clients that were streaming.
+    // Preserve rate-limit headers on streams; otherwise streaming clients lose budget information.
     let stub = Stub::start(|_| Reply::Stream {
         status: 200,
         content_type: "text/event-stream",
@@ -1344,9 +1289,8 @@ fn the_upstream_headers_reach_a_streaming_client() {
 
 #[test]
 fn a_client_cannot_inject_the_provider_owned_headers() {
-    // The Grok Build headers describe the client the proxy speaks for. A
-    // client that set them must not be able to make the proxy claim to be
-    // some other build.
+    // Grok Build headers identify the client the proxy speaks for; reject client-supplied
+    // values that would make the proxy claim a different build.
     let stub = Stub::start(|_| Reply::json(200, r#"{"ok":true}"#));
     let harness = harness(&stub, "secret-key", "grok-token");
 
@@ -1369,15 +1313,12 @@ fn a_client_cannot_inject_the_provider_owned_headers() {
 
 #[test]
 fn a_streamed_response_without_a_content_type_is_still_a_stream() {
-    // `api.openai.com` answers a streamed Responses request with no
-    // `Content-Type` header at all. A header-only check sends the stream down
-    // the plain-body path and tries to parse `event: response.created` as
-    // JSON, which fails with "the response is not JSON".
+    // Streamed Responses may omit Content-Type; a header-only check would parse SSE as JSON.
     let stub = Stub::start(|request| {
         if request.path.starts_with("/v1/responses") {
             Reply::Stream {
                 status: 200,
-                // No Content-Type header, exactly as OpenAI sends it.
+                // No Content-Type header, matching OpenAI's streamed response.
                 content_type: "",
                 chunks: vec![
                     (
@@ -1438,7 +1379,6 @@ fn a_streamed_response_without_a_content_type_is_still_a_stream() {
 
 #[test]
 fn a_streamed_response_without_a_content_type_reaches_a_streaming_client() {
-    // The same missing header must not break the streaming path either.
     let stub = Stub::start(|request| {
         if request.path.starts_with("/v1/responses") {
             Reply::Stream {
@@ -1483,8 +1423,7 @@ fn a_streamed_response_without_a_content_type_reaches_a_streaming_client() {
 
     assert_eq!(response.status(), 200);
     let text = response.into_body().read_to_string().expect("stream text");
-    // The deltas arrive as they do upstream; the completed event closes the
-    // stream rather than repeating the whole answer.
+    // Emit deltas as received; the completed event must not repeat the full answer.
     assert!(text.contains("chat.completion.chunk"), "{text}");
     assert!(text.contains(r#""content":"hi""#), "{text}");
     assert!(text.contains(r#""finish_reason":"stop""#), "{text}");
@@ -1797,9 +1736,6 @@ fn the_daemon_usage_credential_cannot_authorize_other_routes() {
 
 #[test]
 fn a_native_responses_request_is_forwarded_untouched() {
-    // A Responses-only provider speaks the Responses API natively. A request
-    // to `/v1/responses` must be forwarded as it is; translating it as if it
-    // were a Chat Completions request loses the input entirely.
     let stub = Stub::start(|request| {
         if request.path.starts_with("/v1/responses") {
             Reply::Stream {
@@ -1841,7 +1777,6 @@ fn a_native_responses_request_is_forwarded_untouched() {
     assert_eq!(response.status(), 200);
     let text = response.into_body().read_to_string().expect("body text");
 
-    // The upstream saw the input, unchanged.
     let requests = stub.requests();
     let upstream = requests.first().expect("the upstream saw the request");
     let sent: serde_json::Value =
@@ -1851,8 +1786,6 @@ fn a_native_responses_request_is_forwarded_untouched() {
         "the native request was mangled: {sent}"
     );
 
-    // And the answer came back in the Responses shape, not a Chat
-    // Completions one.
     let answer: serde_json::Value = serde_json::from_str(&text).expect("a json body");
     assert_eq!(answer["object"], "response", "{answer}");
     assert_eq!(answer["status"], "completed", "{answer}");
@@ -1864,11 +1797,6 @@ fn a_native_responses_request_is_forwarded_untouched() {
 
 #[test]
 fn a_native_provider_error_body_is_forwarded_byte_for_byte() {
-    // A native provider speaks the client's shape, so a 200 body is the
-    // client's to interpret — even when it carries an error object. The
-    // `!native` gate on the plain-body classifier is what keeps this body
-    // untouched; without it the proxy would rewrite it into its own error
-    // shape and change the status.
     let upstream_body = r#"{"error":{"type":"server_error","code":"subscription_sharing_usage_unavailable","message":"the shared allowance is unavailable"}}"#;
     let stub = Stub::start(move |_| Reply::json(200, upstream_body));
     let harness = harness(&stub, "secret-key", "grok-token");
@@ -2043,9 +1971,6 @@ fn media_response_with_an_unexpected_content_type_answers_502() {
 
 #[test]
 fn a_chatgpt_chat_request_carries_the_image_part_upstream() {
-    // The translated path must deliver what the catalogue advertises: an
-    // image-only message becomes an `input_image` part, with the URL and
-    // `detail` the client sent, and the message item survives translation.
     let stub = Stub::start(|request| {
         if request.path.starts_with("/v1/responses") {
             Reply::json(
@@ -2091,7 +2016,6 @@ fn a_chatgpt_chat_request_carries_the_image_part_upstream() {
     let forwarded = requests.first().expect("the upstream saw the request");
     let sent: serde_json::Value = serde_json::from_str(&forwarded.body).expect("forwarded json");
 
-    // The Chat shape is gone; the image is a Responses part.
     assert!(sent.get("messages").is_none(), "{sent}");
     assert_eq!(
         sent["input"][0]["content"][0]["type"], "input_image",
@@ -2106,8 +2030,6 @@ fn a_chatgpt_chat_request_carries_the_image_part_upstream() {
 
 #[test]
 fn an_xai_chat_request_is_forwarded_byte_for_byte_with_media_parts() {
-    // x.ai speaks both shapes, so its body must reach the upstream exactly as
-    // the client sent it — including an image part Chat Completions defines.
     let stub = Stub::start(|_| {
         Reply::json(
             200,
@@ -2146,8 +2068,6 @@ fn an_xai_chat_request_is_forwarded_byte_for_byte_with_media_parts() {
 
 #[test]
 fn a_refusal_reaches_a_chat_client_as_a_content_part() {
-    // The non-streaming path returns a refusal as a part array. A refusal-only
-    // answer must not be an empty string.
     let stub = Stub::start(|request| {
         if request.path.starts_with("/v1/responses") {
             Reply::json(

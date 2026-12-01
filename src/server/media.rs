@@ -1,8 +1,5 @@
-//! Native media endpoints that are not inference.
-//!
-//! A provider declares the media paths it serves in its spec. A path is
-//! forwarded verbatim, with the upstream's own status, headers, and body, and
-//! is enabled only after a live probe has confirmed it.
+//! Provider-declared media paths pass through with upstream status, headers, and body.
+//! They are exposed only after a successful live probe.
 
 use serde_json::Value;
 
@@ -13,10 +10,7 @@ use super::{
     Request, Response, ServerContext, chat::ReleasingStream, openai_error, openai_error_with_code,
 };
 
-/// Handle a native media path, or leave an unrelated path to the normal 404.
-///
-/// Only POST candidates are currently supported; another declared method is
-/// refused with 405 rather than being forwarded as POST.
+/// Only POST candidates are supported; other declared methods get 405.
 pub fn handle(request: &Request, context: &ServerContext) -> Option<Response> {
     let path = upstream::normalize_path(request.path());
     let declared_anywhere = context.providers.values().any(|handle| {
@@ -63,9 +57,8 @@ pub fn handle(request: &Request, context: &ServerContext) -> Option<Response> {
         }
         MediaRoute::Found(route) if route.method == "POST" => route,
         MediaRoute::Found(_route) => {
-            // Only POST candidates are currently supported by send_with_auth's
-            // request-body forwarding path. Do not accidentally forward another
-            // declared method as POST.
+            // send_with_auth only forwards request bodies for POST; reject other methods
+            // rather than silently forwarding them as POST.
             return Some(super::method_not_allowed(&request.method, "POST"));
         }
     };
@@ -156,7 +149,6 @@ enum MediaRoute<'a> {
     Found(&'a MediaPath),
 }
 
-/// Match a normalized path and the exact method declared by the provider.
 fn match_media_path<'a>(media_paths: &'a [MediaPath], path: &str, method: &str) -> MediaRoute<'a> {
     let mut allowed = Vec::new();
     for route in media_paths
@@ -206,9 +198,8 @@ mod tests {
 
     #[test]
     fn content_type_allowlist_checks_the_type_before_parameters() {
-        // The route and the out-of-band probe share this rule; a route that
-        // accepted a type the probe called a mismatch would make a recorded
-        // result meaningless.
+        // The route and live probe must share this rule, or a recorded probe can
+        // approve a type the route rejects (or vice versa).
         assert!(content_type_matches(
             &["application/json"],
             Some("application/json; charset=utf-8"),

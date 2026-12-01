@@ -1,5 +1,3 @@
-//! `eggpass eggpool` setup and revocation.
-
 use std::path::PathBuf;
 
 use crate::cli::args::{EggpoolAction, EggpoolControl};
@@ -7,7 +5,6 @@ use crate::cli::{CommandError, Context};
 use crate::config::Config;
 use crate::daemon::{self, DaemonState};
 
-/// Configure or revoke the EggPool connection.
 pub fn eggpool(context: &Context, action: EggpoolAction) -> Result<(), CommandError> {
     match action {
         EggpoolAction::Setup {

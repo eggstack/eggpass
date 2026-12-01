@@ -1,14 +1,10 @@
-//! eggpass refresh.
-//!
-//! This command deliberately bypasses expiry checks: it is the manual recovery
-//! path when a user wants to refresh stored credentials immediately.
+//! `eggpass refresh` bypasses expiry checks for manual credential recovery.
 
 use crate::auth::refresh::TokenError;
 use crate::cli::prompt::{self, Choice};
 use crate::cli::{CommandError, Context};
 use crate::provider::{ProviderId, ProviderRuntime};
 
-/// Force-refresh one signed-in provider's stored credentials.
 pub fn refresh(context: &Context, provider: Option<ProviderId>) -> Result<(), CommandError> {
     let signed_in: Vec<ProviderId> = ProviderId::all()
         .into_iter()
@@ -34,7 +30,6 @@ pub fn refresh(context: &Context, provider: Option<ProviderId>) -> Result<(), Co
                     Some(provider) => provider,
                     None => return Ok(()),
                 },
-                // Cancelling changes nothing.
                 None => return Ok(()),
             }
         }

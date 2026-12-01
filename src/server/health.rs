@@ -1,5 +1,3 @@
-//! The liveness probe.
-
 use super::Response;
 
 /// Handle `GET /health`.

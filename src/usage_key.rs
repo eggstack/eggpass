@@ -1,9 +1,6 @@
-//! Daemon-managed, route-scoped runtime credential for the CLI usage report.
-//!
-//! This secret is intentionally separate from the regular client-key store.
-//! It is generated on every daemon start, stored only in a private runtime
-//! file, and removed on graceful shutdown when the file still contains this
-//! daemon's token.
+//! Separate runtime credential for the CLI usage report, not a client key.
+//! Each daemon creates a private token atomically with directory/file modes
+//! `0700`/`0600`; shutdown removes it only while it still contains that daemon's token.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -39,7 +36,6 @@ impl UsageKey {
         Ok(Self { path, token })
     }
 
-    /// The exact bearer token held by the daemon.
     pub(crate) fn token(&self) -> &str {
         &self.token
     }

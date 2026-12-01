@@ -1,11 +1,5 @@
-//! Translating between the Chat Completions and Responses shapes.
-//!
-//! Sign in with ChatGPT serves the **Responses** API only, and its
-//! conversation has to arrive as an `input` array. A client that speaks Chat
-//! Completions — which is most of them — therefore needs its request
-//! translated on the way in and its answer translated on the way out.
-//!
-//! x.ai speaks both natively, so nothing is translated for it.
+//! ChatGPT only accepts Responses requests, so Chat Completions clients need
+//! translation at the boundary.
 
 use super::parts::{self, Role};
 use serde_json::{Value, json};
@@ -64,7 +58,7 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError>
     let mut output = serde_json::Map::new();
     for (field, value) in object {
         if matches!(field.as_str(), "modalities" | "audio") && value.is_null() {
-            // Optional output configuration serialized as null is unset.
+            // Treat null optional output configuration as unset.
             continue;
         }
         if field == "modalities" {
@@ -84,9 +78,8 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError>
                 .iter()
                 .all(|modality| modality.as_str() == Some("text"))
             {
-                // Text is the translated path's only output modality. It is
-                // the default, so omit the Chat-only field rather than pass
-                // it through to the Responses endpoint.
+                // Responses translation supports text output only; omit Chat-only modality config
+                // instead of forwarding unsupported fields.
                 continue;
             }
             if modalities
@@ -119,7 +112,7 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError>
             ));
         }
         if crate::provider::openai::REJECTED_FIELDS.contains(&field.as_str()) {
-            // This is provider policy from the live route, not an omission; passing these through makes the upstream reject the whole request.
+            // These fields are rejected by the live provider route; forwarding them fails the request.
             continue;
         }
         if CARRIED.contains(&field.as_str()) {
@@ -166,9 +159,7 @@ pub fn chat_request_to_responses(body: &[u8]) -> Result<Vec<u8>, TranslateError>
             json!({"format":map_response_format(format)?}),
         );
     }
-    // A float 1.0 names the same single choice as the integer 1; anything
-    // else has no Responses equivalent. `as_u64` returns `None` for floats,
-    // so both spellings are checked.
+    // Accept integer and float spellings of 1; `as_u64` returns `None` for floats.
     if let Some(n) = object.get("n").filter(|value| !value.is_null())
         && n.as_u64() != Some(1)
         && n.as_f64() != Some(1.0)
@@ -449,8 +440,7 @@ fn convert_tool(tool: &Value) -> Result<Value, TranslateError> {
     Ok(converted)
 }
 
-/// Convert one Chat Completions tool call into the Responses shape.
-/// The Responses API uses call_id to match a tool result to this call.
+/// `call_id` links the subsequent tool result to this Responses call.
 fn convert_tool_call(call: &Value) -> Result<Value, TranslateError> {
     let Some(function) = call.get("function") else {
         return Err(unsupported_parameter(
@@ -472,7 +462,6 @@ fn convert_tool_call(call: &Value) -> Result<Value, TranslateError> {
     Ok(json!({"type":"function_call","call_id":call_id,"name":name,"arguments":arguments}))
 }
 
-/// Convert a Responses response into a Chat Completions response.
 pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateError> {
     let value: Value = serde_json::from_slice(body).map_err(|err| {
         TranslateError::new(
@@ -491,8 +480,6 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
                 .unwrap_or("unknown");
             let id = item.get("id").and_then(Value::as_str).unwrap_or("unknown");
             if kind == "function_call" || kind == "reasoning" {
-                // Tool calls and thinking are projected separately via
-                // response_tool_calls / response_reasoning below.
                 continue;
             }
             if kind != "message" {
@@ -511,9 +498,8 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
             {
                 match part.get("type").and_then(Value::as_str).unwrap_or("unknown") {
                     "output_text" => {
-                        // Web-search citations arrive as `annotations` on the text part. The Chat
-                        // Completions string shape has nowhere to carry them, so a populated
-                        // list is named rather than stripped.
+                        // The Chat string shape cannot carry citations; reject populated annotations
+                        // rather than silently dropping them.
                         if part.get("annotations").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
                             return Err(TranslateError::new("unmappable_output_item", format!("Responses output content part output_text in item {id} carries annotations with no Chat Completions equivalent")));
                         }
@@ -569,19 +555,8 @@ pub fn responses_to_chat_completion(body: &[u8]) -> Result<Vec<u8>, TranslateErr
         .map_err(|err| TranslateError::new("unmappable_output_item", err.to_string()))
 }
 
-/// The tool calls in a Responses object.
-///
-/// The Responses API carries a tool call as an output item of type
-/// `function_call`: the tool's name, the arguments it was given, and the
-/// `call_id` that ties the call to the tool's answer. The Chat Completions
-/// shape asks for the same thing in `message.tool_calls`.
-///
-/// The `call_id` is the client's handle on the call, so it is preferred over
-/// the item's own id.
-///
-/// A call without a name is a named error, not a drop: an empty function name
-/// is not a call a client can make, and omitting the item would turn a failed
-/// answer into an empty success.
+/// Map Responses function calls to Chat Completions, preserving `call_id`.
+/// A missing function name is an error, not a dropped call that could hide failure.
 fn response_tool_calls(value: &Value) -> Result<Vec<Value>, TranslateError> {
     let Some(output) = value.get("output").and_then(Value::as_array) else {
         return Ok(Vec::new());
@@ -614,7 +589,6 @@ fn response_tool_calls(value: &Value) -> Result<Vec<Value>, TranslateError> {
     Ok(calls)
 }
 
-/// The named error for a `function_call` with no usable name.
 fn nameless_function_call_error(item: &Value) -> TranslateError {
     let id = item
         .get("call_id")
@@ -629,7 +603,6 @@ fn nameless_function_call_error(item: &Value) -> TranslateError {
     )
 }
 
-/// The assistant text in a Responses object.
 pub fn response_text(value: &Value) -> String {
     let Some(output) = value.get("output").and_then(Value::as_array) else {
         return String::new();
@@ -654,11 +627,7 @@ pub fn response_text(value: &Value) -> String {
     parts.join("")
 }
 
-/// The thinking text in a Responses object.
-///
-/// The reasoning items carry a `summary` — a list of `summary_text` parts —
-/// rather than the reasoning itself. The summary is what the upstream is
-/// willing to hand over, so it is what a client is shown.
+/// Responses expose only a reasoning `summary`; return it as the client's reasoning text.
 fn response_reasoning(value: &Value) -> String {
     let Some(output) = value.get("output").and_then(Value::as_array) else {
         return String::new();
@@ -683,7 +652,6 @@ fn response_reasoning(value: &Value) -> String {
     parts.join("\n\n")
 }
 
-/// The finish reason of a Responses object.
 fn finish_reason(value: &Value) -> &'static str {
     match value.get("status").and_then(Value::as_str) {
         Some("incomplete") => "length",
@@ -692,7 +660,6 @@ fn finish_reason(value: &Value) -> &'static str {
     }
 }
 
-/// The usage of a Responses object, in the Chat Completions shape.
 fn responses_usage_to_chat(usage: Option<&Value>) -> Option<Value> {
     let usage = usage?;
     let input = usage
@@ -715,7 +682,6 @@ fn responses_usage_to_chat(usage: Option<&Value>) -> Option<Value> {
     }))
 }
 
-/// Turn a Responses id into a Chat Completions id.
 fn chat_id(id: Option<&str>) -> String {
     match id {
         Some(id) => format!("chatcmpl-{}", id.trim_start_matches("resp_")),
@@ -723,7 +689,6 @@ fn chat_id(id: Option<&str>) -> String {
     }
 }
 
-/// The current time, in seconds since the unix epoch.
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -731,38 +696,22 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// A tool call the model asked for.
-///
-/// The upstream tells the story of a tool call across several events: the call
-/// is announced, its arguments arrive in pieces, and the call is completed.
-/// The pieces are tied together by the upstream's item id.
+/// Accumulates calls whose arguments arrive across events, joined by upstream item ID.
 struct ToolCall {
     /// The upstream's item id, which its argument events name.
     item_id: String,
     /// The id the client matches the tool's answer against.
     call_id: String,
-    /// The tool's name.
     name: String,
-    /// The arguments seen so far.
     arguments: String,
-    /// Whether the client has been told about this call.
     announced: bool,
 }
 
-/// Rewrites a Responses event stream into Chat Completions chunks.
-///
-/// The event stream is read a chunk at a time and rewritten on the way
-/// through, so the client sees the chunks as they arrive rather than after
-/// the whole answer has been received.
+/// Incrementally translate Responses events into Chat Completions chunks.
 pub struct ResponsesToChatStream<R> {
     source: R,
-    /// Bytes that have arrived but do not yet form a complete event.
-    ///
-    /// A buffer of *bytes* rather than a `String`, because a read boundary
-    /// falls wherever the socket puts it and a multi-byte character can
-    /// straddle one. Decoding per read would replace half a character with
-    /// `U+FFFD`; the buffer is decoded only up to a blank line, which is an
-    /// ASCII boundary and therefore a whole-character one.
+    /// Incomplete event bytes. Decode only at a blank-line boundary: socket reads can split UTF-8,
+    /// but the ASCII delimiter cannot.
     buffer: Vec<u8>,
     pending: Vec<u8>,
     finished: bool,
@@ -776,9 +725,7 @@ pub struct ResponsesToChatStream<R> {
     refusal_deltas: Vec<String>,
 }
 
-/// Detect annotations anywhere in a final/done stream event. Provider versions
-/// may expose them on the annotation event, a completed content part, an item,
-/// or the terminal response object.
+/// Provider versions expose annotations on different event levels; inspect the event tree.
 fn has_populated_annotations(value: &Value) -> bool {
     match value {
         Value::Object(object) => object.iter().any(|(key, nested)| {
@@ -794,7 +741,6 @@ fn has_populated_annotations(value: &Value) -> bool {
 }
 
 impl<R: Read> ResponsesToChatStream<R> {
-    /// Wrap an upstream event stream.
     pub fn new(source: R) -> ResponsesToChatStream<R> {
         ResponsesToChatStream {
             source,
@@ -812,7 +758,6 @@ impl<R: Read> ResponsesToChatStream<R> {
         }
     }
 
-    /// One Chat Completions chunk.
     fn chunk(&self, delta: Value, finish_reason: Value) -> Vec<u8> {
         let chunk = json!({
             "id": self.id,
@@ -828,7 +773,6 @@ impl<R: Read> ResponsesToChatStream<R> {
         encode_event(&chunk)
     }
 
-    /// The tool call with this item id, if there is one.
     fn tool_call_index(&self, item_id: Option<&str>) -> Option<usize> {
         let item_id = item_id?;
         self.tool_calls
@@ -836,10 +780,7 @@ impl<R: Read> ResponsesToChatStream<R> {
             .position(|call| call.item_id == item_id)
     }
 
-    /// Note a tool call, and answer the index it is known by.
-    ///
-    /// A call that has not been seen before is given the next index; the
-    /// Chat Completions shape numbers the calls in the order they arrive.
+    /// Assign tool-call indexes by arrival order, matching Chat Completions ordering.
     fn register_tool_call(&mut self, item_id: &str, call_id: &str, name: &str) -> usize {
         if let Some(index) = self.tool_call_index(Some(item_id)) {
             return index;
@@ -854,10 +795,7 @@ impl<R: Read> ResponsesToChatStream<R> {
         self.tool_calls.len() - 1
     }
 
-    /// Tell the client about a tool call, once.
-    ///
-    /// The client needs the call's id and name before the arguments, so the
-    /// first chunk carries those and the arguments follow in their own chunks.
+    /// Send each call's ID and name before its argument chunks.
     fn announce_tool_call(&mut self, index: usize) -> Vec<u8> {
         let Some(call) = self.tool_calls.get(index) else {
             return Vec::new();
@@ -880,12 +818,7 @@ impl<R: Read> ResponsesToChatStream<R> {
         self.chunk(delta, Value::Null)
     }
 
-    /// Carry the arguments of a tool call across.
-    ///
-    /// The upstream sends the arguments twice: in pieces, and once whole. The
-    /// pieces are sent on as they arrive; the whole copy is only sent when
-    /// something is missing, so the client is not given the same arguments
-    /// twice.
+    /// Upstream sends arguments as deltas and again whole; emit only missing bytes to avoid duplicates.
     fn carry_arguments(&mut self, index: usize, arguments: &str) -> Vec<u8> {
         if arguments.is_empty() {
             return Vec::new();
@@ -897,14 +830,12 @@ impl<R: Read> ResponsesToChatStream<R> {
             .map(|call| call.arguments.clone())
             .unwrap_or_default();
 
-        // What the client still needs to see.
         let missing = if seen.is_empty() {
             arguments.to_string()
         } else if arguments.starts_with(&seen) {
             arguments[seen.len()..].to_string()
         } else {
-            // The upstream changed its mind about the arguments. There is no
-            // way to take the first copy back, so the first copy stands.
+            // Emitted arguments cannot be retracted; keep the first copy if upstream diverges.
             String::new()
         };
 
@@ -926,11 +857,9 @@ impl<R: Read> ResponsesToChatStream<R> {
         self.chunk(delta, Value::Null)
     }
 
-    /// Translate one Responses event into the chunks it produces.
     fn translate_event(&mut self, event: &Value) -> Vec<u8> {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
 
-        // The first event carries the response, and with it the id and model.
         if let Some(response) = event.get("response") {
             if let Some(id) = response.get("id").and_then(Value::as_str) {
                 self.id = chat_id(Some(id));
@@ -953,7 +882,7 @@ impl<R: Read> ResponsesToChatStream<R> {
                     "Responses stream event {kind} carries annotations with no Chat Completions equivalent"
                 ),
             });
-            // Let terminal events reach the terminal-error/suppression logic.
+            // Preserve terminal events for final error and suppression handling.
             if !matches!(kind, "response.completed" | "response.incomplete") {
                 return Vec::new();
             }
@@ -968,8 +897,7 @@ impl<R: Read> ResponsesToChatStream<R> {
             ));
             return Vec::new();
         }
-        // Annotation events have nowhere to go in the Chat shape: a populated
-        // annotation list is named rather than stripped.
+        // Chat has no citation field; populated annotations must fail, not disappear.
         if kind == "response.output_text.annotation.added" {
             let id = event
                 .get("item_id")
@@ -986,10 +914,7 @@ impl<R: Read> ResponsesToChatStream<R> {
         ) && let Some(item) = event.get("item")
         {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-            // Function calls are announced by the arms below, reasoning arrives
-            // as summary deltas, and message text arrives as output deltas.
-            // Anything else has no Chat Completions equivalent and must fail
-            // loud rather than vanish.
+            // Unsupported output events have no Chat equivalent; fail instead of silently dropping them.
             if item_type != "function_call" && item_type != "reasoning" && item_type != "message" {
                 let id = item.get("id").and_then(Value::as_str).unwrap_or("unknown");
                 self.unmappable_item = Some(format!(
@@ -1000,8 +925,6 @@ impl<R: Read> ResponsesToChatStream<R> {
         }
         match kind {
             "response.output_item.added" => {
-                // A tool call starts. The name and the id come with it; the
-                // arguments arrive as their own events.
                 let Some(item) = event.get("item") else {
                     return Vec::new();
                 };
@@ -1057,10 +980,7 @@ impl<R: Read> ResponsesToChatStream<R> {
                 self.carry_arguments(index, arguments)
             }
             "response.output_item.done" => {
-                // The whole of a tool call.
-                //
-                // The upstream may finish a call without ever announcing it,
-                // so the call is registered here as well.
+                // A completed call may arrive without an earlier announcement, so register it here.
                 let Some(item) = event.get("item") else {
                     return Vec::new();
                 };
@@ -1141,9 +1061,7 @@ impl<R: Read> ResponsesToChatStream<R> {
                 self.chunk(json!({"refusal":refusal}), Value::Null)
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                // The thinking text arrives as its own events, ahead of the
-                // answer. It goes out in `reasoning_content`, the field x.ai's
-                // Chat Completions answer uses for the same thing.
+                // x.ai carries thinking in `reasoning_content`; forward its separate events there.
                 let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
                 if delta.is_empty() {
                     return Vec::new();
@@ -1247,7 +1165,6 @@ impl<R: Read> ResponsesToChatStream<R> {
                 out.extend_from_slice(b"data: [DONE]\n\n");
                 out
             }
-            // Everything else is bookkeeping the client does not need.
             _ => Vec::new(),
         }
     }
@@ -1267,14 +1184,11 @@ impl<R: Read> Read for ResponsesToChatStream<R> {
                 return Ok(0);
             }
 
-            // Pull more of the upstream stream.
             let mut chunk = [0u8; 4096];
             let read = self.source.read(&mut chunk)?;
             if read == 0 {
                 self.finished = true;
-                // Flush whatever is left: it is a final event that never got
-                // its trailing blank line. `split_events` yields it as one
-                // event, so it is translated exactly once.
+                // Process a final event even if EOF arrives before its blank-line delimiter.
                 let rest = std::mem::take(&mut self.buffer);
                 if !rest.is_empty() {
                     let text = String::from_utf8_lossy(&rest);
@@ -1293,7 +1207,6 @@ impl<R: Read> Read for ResponsesToChatStream<R> {
 
             self.buffer.extend_from_slice(&chunk[..read]);
 
-            // Translate every complete event we have.
             let mut events: Vec<String> = Vec::new();
             while let Some(index) = blank_line(&self.buffer) {
                 let event: Vec<u8> = self.buffer.drain(..index + 2).collect();
@@ -1314,21 +1227,15 @@ impl<R: Read> Read for ResponsesToChatStream<R> {
     }
 }
 
-/// Encode one event as a server-sent event.
 fn encode_event(value: &Value) -> Vec<u8> {
     format!("data: {value}\n\n").into_bytes()
 }
 
-/// The offset of the first blank line in a byte buffer.
-///
-/// A complete server-sent event ends with `\n\n`. Because `\n` cannot appear
-/// inside a multi-byte character, a region ending at one is whole UTF-8 and
-/// can be decoded without splitting a character.
+/// Find an SSE blank-line delimiter, an ASCII boundary safe for UTF-8 decoding.
 fn blank_line(buffer: &[u8]) -> Option<usize> {
     buffer.windows(2).position(|pair| pair == b"\n\n")
 }
 
-/// Split a buffer into complete server-sent events.
 fn split_events(buffer: &str) -> Vec<String> {
     let mut events = Vec::new();
     let mut rest = buffer;
@@ -1343,7 +1250,6 @@ fn split_events(buffer: &str) -> Vec<String> {
     events
 }
 
-/// Read the JSON payload of a server-sent event.
 fn parse_event(event: &str) -> Option<Value> {
     let payload: String = event
         .lines()
@@ -1362,8 +1268,6 @@ fn parse_event(event: &str) -> Option<Value> {
 mod tests {
     use super::*;
 
-    /// A reader that hands back `size` bytes at a time, so the read boundary
-    /// falls wherever the test wants it.
     struct Trickle {
         data: Vec<u8>,
         at: usize,
@@ -1380,7 +1284,6 @@ mod tests {
         }
     }
 
-    /// Run a stream through the translator and return what the client sees.
     fn translate(stream: &str, read_size: usize) -> String {
         let data = stream.as_bytes().to_vec();
         let mut subject = ResponsesToChatStream::new(Trickle {
@@ -1395,9 +1298,6 @@ mod tests {
 
     #[test]
     fn a_multibyte_character_split_across_a_read_keeps_its_bytes() {
-        // One byte per read puts the boundary between the two bytes of every
-        // `é`. Decoding each read on its own would replace each half with
-        // U+FFFD, which is what this test exists to prevent.
         let stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ééé\"}\n\n";
 
         for read_size in [1, 2, 3, 5, 7, 11] {
@@ -1415,8 +1315,6 @@ mod tests {
 
     #[test]
     fn a_final_event_without_a_blank_line_is_translated_once() {
-        // The stream ends without its trailing blank line. `split_events`
-        // yields the leftover as one event, so it must not be parsed twice.
         let stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}";
         let text = translate(stream, 4096);
 
@@ -1451,16 +1349,13 @@ mod tests {
         assert_eq!(value["input"][1]["role"], "assistant");
         assert_eq!(value["input"][1]["content"][0]["type"], "output_text");
 
-        // The rejected fields are not carried over.
         assert!(value.get("temperature").is_none());
         assert!(value.get("max_tokens").is_none());
     }
 
     #[test]
     fn the_thinking_level_is_renamed_for_the_responses_api() {
-        // A Chat Completions client names the thinking level with
-        // `reasoning_effort`. The Responses API rejects that spelling
-        // outright, so it is renamed rather than dropped.
+        // Responses rejects `reasoning_effort`; translate it instead of dropping the setting.
         let body = br#"{
             "model": "gpt-6.1-sol",
             "messages": [{"role": "user", "content": "hello"}],
@@ -1471,17 +1366,13 @@ mod tests {
         let value: Value = serde_json::from_slice(&converted).unwrap();
 
         assert_eq!(value["reasoning"]["effort"], "xhigh");
-        // The summary is asked for, because the Chat Completions shape has
-        // nowhere else to carry the thinking.
+        // Request the summary because Chat Completions has no other thinking field.
         assert_eq!(value["reasoning"]["summary"], "auto");
-        // The Chat Completions spelling is never forwarded.
         assert!(value.get("reasoning_effort").is_none());
     }
 
     #[test]
     fn a_responses_shaped_thinking_level_is_left_alone() {
-        // A client that already speaks the Responses shape keeps its own
-        // parameters.
         let body = br#"{
             "model": "gpt-6.1-sol",
             "messages": [{"role": "user", "content": "hello"}],
@@ -1527,8 +1418,6 @@ mod tests {
 
     #[test]
     fn a_responses_shaped_token_limit_is_carried() {
-        // A client that already uses the Responses spelling must keep its
-        // limit; the field is Responses-valid, so there is nothing to rename.
         let body = br#"{
             "model": "gpt-6.1-sol",
             "messages": [{"role": "user", "content": "hello"}],
@@ -1543,8 +1432,7 @@ mod tests {
 
     #[test]
     fn the_thinking_text_is_carried_in_the_chat_completions_answer() {
-        // x.ai's Chat Completions answer carries the thinking in
-        // `reasoning_content`, so the same field is used here.
+        // x.ai carries thinking in `reasoning_content`.
         let body = br#"{
             "id": "resp_1",
             "model": "gpt-6.1-sol",
@@ -1669,7 +1557,6 @@ mod tests {
 
     #[test]
     fn a_tool_call_becomes_a_chat_tool_call() {
-        // The upstream's own shape for a tool call, taken from a live answer.
         let body = br#"{
             "id": "resp_1",
             "object": "response",
@@ -1709,9 +1596,7 @@ mod tests {
 
     #[test]
     fn the_tool_call_is_carried_back_into_the_conversation() {
-        // The client sends the model's own tool call back with the tool's
-        // answer. The Responses API expects the call to be in the conversation
-        // before the answer, matched by their `call_id`.
+        // Responses requires the assistant tool call before its result, linked by `call_id`.
         let body = br#"{
             "model": "gpt-6-luna",
             "messages": [
@@ -1738,7 +1623,6 @@ mod tests {
         assert_eq!(call["name"], "get_weather");
         assert_eq!(call["arguments"], "{\"city\":\"Paris\"}");
 
-        // The tool's answer follows it.
         let output = &value["input"][2];
         assert_eq!(output["type"], "function_call_output");
         assert_eq!(output["call_id"], "call_6738e7ba38504b03a7da80b2893ed7b6");
@@ -1747,7 +1631,6 @@ mod tests {
 
     #[test]
     fn a_tool_call_is_streamed_as_it_arrives() {
-        // The upstream's own events for a tool call, taken from a live answer.
         let events = concat!(
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6-luna\"}}\n\n",
             "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n",
@@ -1762,13 +1645,11 @@ mod tests {
         let mut out = String::new();
         translator.read_to_string(&mut out).unwrap();
 
-        // The call is announced with its id and name.
         assert!(out.contains("\"id\":\"call_1\""), "{out}");
         assert!(out.contains("\"name\":\"get_weather\""), "{out}");
         assert!(out.contains("\"type\":\"function\""), "{out}");
 
-        // The arguments arrive in pieces, and are not sent twice: the upstream
-        // sends them once in pieces and once whole.
+        // Upstream sends arguments as deltas and again whole; emit them only once.
         assert!(out.contains("\"arguments\":\"{\\\"city\\\":\""), "{out}");
         assert!(out.contains("\"arguments\":\"\\\"Paris\\\"}\""), "{out}");
         assert_eq!(out.matches("city").count(), 1, "{out}");
@@ -1780,7 +1661,6 @@ mod tests {
 
     #[test]
     fn a_tool_call_that_never_announced_itself_still_arrives() {
-        // Some upstreams finish a call without announcing it first.
         let events = concat!(
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n",
             "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"status\":\"completed\"}}\n\n",
@@ -1799,7 +1679,6 @@ mod tests {
 
     #[test]
     fn an_ordinary_answer_still_finishes_with_stop() {
-        // A message that also names a tool is not a tool call.
         let events = concat!(
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n",
             "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
@@ -1828,7 +1707,6 @@ mod tests {
         let mut out = String::new();
         translator.read_to_string(&mut out).unwrap();
 
-        // Two content chunks and a final one with the finish reason.
         assert_eq!(out.matches("chat.completion.chunk").count(), 3, "{out}");
         assert!(out.contains("\"content\":\"he\""), "{out}");
         assert!(out.contains("\"content\":\"llo\""), "{out}");
@@ -1855,9 +1733,7 @@ mod tests {
 
     #[test]
     fn a_successful_response_with_a_null_error_is_an_answer() {
-        // The Responses object always carries an `error` key, and it is `null`
-        // on success. Treating a present-but-null error as a failure turned
-        // every successful ChatGPT answer into `content: null`.
+        // A present-but-null `error` means success; treating it as failure discards valid answers.
         let body = br#"{
             "id": "resp_1",
             "model": "gpt-5.6-sol",
@@ -2307,8 +2183,7 @@ mod tests {
             );
         }
 
-        // Text-only modalities are the default and therefore an intentional
-        // no-op; stream_options.include_usage is also validated then omitted.
+        // Text-only is the default; validate `include_usage` but omit it from the translated request.
         let request = br#"{"model":"fixture","messages":[],"modalities":["text"],"stream_options":{"include_usage":true}}"#;
         let output: Value =
             serde_json::from_slice(&chat_request_to_responses(request).unwrap()).unwrap();
@@ -2497,12 +2372,8 @@ mod tests {
         }
     }
 
-    /// Every key a recorded probe may carry.
-    ///
-    /// A closed list is the point: a field that is not here cannot reach the
-    /// fixture by accident, so a body, a prompt, or a credential cannot slip
-    /// in under a new name. A legitimate new metadata field extends this list
-    /// deliberately.
+    /// Closed allowlist prevents prompts, bodies, or credentials entering fixtures.
+    /// Add new metadata fields only after review.
     const ALLOWED_METADATA_KEYS: &[&str] = &[
         "record_type",
         "captured_on",
@@ -2527,9 +2398,7 @@ mod tests {
         "candidates",
         "provider",
         "enabled",
-        // What a direct provider probe reports. These come from
-        // `eggpass probe media`, so a recorded row is produced by the tool
-        // rather than transcribed by hand.
+        // Probe metadata must come from `eggpass probe media`, not handwritten rows.
         "candidate_path",
         "probe_method",
         "request_model",
@@ -2544,7 +2413,7 @@ mod tests {
         "upstream_contacted",
     ];
 
-    /// Reject any key that is not in the reviewed list, at any depth.
+    /// Reject unreviewed metadata keys at any depth.
     fn assert_only_allowlisted_metadata_keys(value: &Value, path: &str) {
         match value {
             Value::Object(object) => {
@@ -2607,9 +2476,8 @@ mod tests {
             "a proxy-state row must say it is not a provider measurement"
         );
 
-        // A direct provider measurement is the only recorded row that may
-        // claim a provider signal, and it may never have travelled through the
-        // proxy or kept a body.
+        // Only direct measurements may claim a provider signal; proxy-carried rows and
+        // captured bodies are not valid probe fixtures.
         let provider_probes = fixture["provider_media_probes"]
             .as_array()
             .expect("the direct provider probe list");

@@ -5,11 +5,9 @@ use http::Uri;
 
 use crate::{Error, Result};
 
-/// The x.ai OAuth issuer.
 pub const XAI_ISSUER: &str = "https://auth.x.ai";
 /// The public x.ai / Grok CLI client identifier.
 pub const XAI_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
-/// The OpenAI OAuth issuer.
 pub const OPENAI_ISSUER: &str = "https://auth.openai.com";
 /// The temporary client identifier used to register an OpenAI agent.
 pub const OPENAI_ENTRY_CLIENT_ID: &str = "dynamic_agent_client";
@@ -174,7 +172,7 @@ impl OAuthProviderConfig {
     /// The built-in Sign in with ChatGPT for Open Source profile.
     ///
     /// OpenAI issues a client ID during the first registration. Save the
-    /// callback's issued ID in the returned [`Credentials`] and pass it to the
+    /// callback's issued ID in the returned [`Credentials`](crate::Credentials) and pass it to the
     /// next authorization/refresh call. The built-in registration hint is
     /// `eggpass`; callers may build a custom profile to use another hint.
     pub fn openai() -> Self {

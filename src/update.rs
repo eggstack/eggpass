@@ -1,41 +1,9 @@
-//! Bounded self-update.
-//!
-//! This module owns *policy*: which release is acceptable, whether this
-//! installation may be updated at all, and what the candidate must say about
-//! itself. Everything mechanical is delegated to the published `eggup` crates,
-//! which already own it:
-//!
-//! - acquisition and the transport seam: `eggup-acquisition` and
-//!   `eggup-eggfetch`;
-//! - the release manifest projection: `eggup-eggpack`;
-//! - digest binding, bounded candidate execution, locked ownership
-//!   revalidation, and rollback: `eggup-core`.
-//!
-//! Nothing here re-implements a checksum, a staging directory, a lock, or a
-//! rollback. Adding a second copy of any of those is the failure mode this
-//! module exists to avoid.
-//!
-//! # The release input
-//!
-//! A release publishes a `release-manifest.json` produced by `eggpack`, beside
-//! the binaries it names. The manifest is the whole input: it carries the
-//! release id, the asset name for each target, the asset's exact size, and
-//! its SHA-256. The digest is *integrity* evidence, not authenticity — it
-//! proves the bytes were not corrupted, not that they came from us.
-//!
-//! # The transport
-//!
-//! `eggup-eggfetch` is the only production transport. It carries its own
-//! TLS stack, and that is the point: the release host rejects a generic
-//! user agent, and a transport that cannot reach the version authority is not
-//! qualified, however small it is.
-//!
-//! # Ownership
-//!
-//! The file about to be replaced must prove it is the file this process is
-//! running. That proof is its exact SHA-256, re-read by `eggup` under the
-//! mutation lock immediately before the commit. The file name, the `PATH`
-//! order, and the directory it lives in prove nothing.
+//! Bounded self-update policy. `eggup` owns acquisition and bounded downloads,
+//! candidate execution, digest checks, locked ownership revalidation, and rollback.
+//! This module must not re-implement those primitives.
+//! The manifest digest proves integrity, not authenticity.
+//! The live destination's exact digest is revalidated under the mutation lock
+//! immediately before commit.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,16 +22,11 @@ use eggup_eggpack::ManifestProjection;
 
 use crate::config::UpdateSettings;
 
-/// The product identity, which is also the release product id.
 pub const PRODUCT: &str = "eggpass";
 
-/// The crate whose published version is this build's version.
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The exact byte ceiling for the release manifest document.
-///
-/// The real document is a few kilobytes. 1 MiB matches the manifest schema's
-/// own ceiling and is still finitely bounded.
+/// Maximum bytes for the release manifest document.
 const MAX_METADATA_BYTES: usize = eggup_eggpack::MAX_MANIFEST_BYTES;
 
 /// The exact byte ceiling for one release artifact.
@@ -72,11 +35,8 @@ const MAX_ARTIFACT_BYTES: u64 = 128 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How many directories above the executable are searched for a Cargo
-/// installation root.
 const CARGO_ROOT_SEARCH_DEPTH: usize = 4;
 
-/// Cargo's canonical source identifier for the default crates.io registry.
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// The User-Agent every outbound request identifies itself with.
@@ -125,26 +85,17 @@ pub enum Provenance {
     /// file and its bookkeeping; the binary is never replaced through Eggup.
     /// Only a default crates.io source is eligible for Cargo delegation.
     CargoManaged {
-        /// The installation root Cargo owns.
         root: PathBuf,
-        /// The version Cargo recorded.
         version: String,
-        /// The source string Cargo recorded for this installation.
         source: String,
     },
     /// The running executable is not Cargo-managed and is positively identified
     /// by its exact digest, which is revalidated under `eggup`'s mutation lock
     /// immediately before replacement.
-    SelfManaged {
-        /// The digest of the running executable.
-        digest: [u8; 32],
-    },
+    SelfManaged { digest: [u8; 32] },
     /// The running executable could not be positively identified, so
     /// replacement cannot be proven safe.
-    Unprovable {
-        /// What went wrong.
-        detail: String,
-    },
+    Unprovable { detail: String },
 }
 
 impl Provenance {
@@ -157,7 +108,6 @@ impl Provenance {
         }
     }
 
-    /// The exact command the user should run instead, when there is one.
     pub fn remediation(&self) -> Option<String> {
         match self {
             Provenance::CargoManaged { root, source, .. } => {
@@ -212,43 +162,29 @@ impl OwnershipVerifier for LiveDigestVerifier {
     }
 }
 
-/// What the update would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatePlan {
-    /// The version running now.
     pub from_version: String,
-    /// The version the catalogue names.
     pub to_version: String,
-    /// The target triple the asset is for.
     pub target: String,
-    /// The asset that will be installed.
     pub asset: String,
-    /// The release the asset comes from.
     pub release: String,
-    /// How this installation is owned.
     pub provenance: Provenance,
 }
 
 /// Why an update did not happen.
 #[derive(Debug)]
 pub enum UpdateError {
-    /// The installation may not be updated by this command.
     Provenance {
-        /// What stopped it.
         provenance: Provenance,
     },
     /// Cargo owns this install, but its source cannot be safely automated.
     CargoSource {
-        /// Human-readable source classification.
         source: &'static str,
-        /// Exact Eggpass release selected by the manifest.
         version: String,
-        /// The Cargo installation root.
         root: PathBuf,
     },
-    /// Cargo could not update or verify a supported installation.
     CargoUpdate {
-        /// What went wrong.
         detail: String,
     },
     /// The platform requires the user to run the exact Cargo command after exit.
@@ -257,52 +193,33 @@ pub enum UpdateError {
         /// Exact command to run after this process closes.
         command: String,
     },
-    /// The host has no published artifact.
     HostUnsupported {
-        /// What was missing.
         detail: String,
     },
-    /// The catalogue could not be read.
     Catalogue {
-        /// What went wrong.
         detail: String,
     },
-    /// The release named is not the one asked for.
     WrongRelease {
-        /// The version asked for.
         wanted: String,
-        /// The version the catalogue names.
         published: String,
     },
-    /// The running build is already the published one.
     AlreadyCurrent {
-        /// The running version.
         current: String,
-        /// The published version.
         published: String,
     },
-    /// The running build is newer than the published one.
     NewerThanPublished {
-        /// The running version.
         current: String,
-        /// The published version.
         published: String,
     },
-    /// The release could not be fetched or was not usable.
     ReleaseEvidence {
-        /// What went wrong.
         detail: String,
     },
-    /// The update transaction failed.
     Transaction {
-        /// What went wrong.
         detail: String,
     },
     /// The transaction reached a terminal state that is not a commit.
     Receipt {
-        /// The disposition.
         disposition: &'static str,
-        /// The recorded detail.
         detail: String,
         /// Where the retained backup is, when there is one.
         recovery_path: Option<PathBuf>,
@@ -398,10 +315,8 @@ pub fn update(
         ),
     })?;
 
-    // A mutating update refuses forbidden provenance *before* asking the
-    // release host anything. When local provenance alone makes the mutation
-    // impossible, there is nothing the network can tell us that changes the
-    // answer.
+    // Reject forbidden provenance before contacting the release host; network
+    // data cannot change a local ownership decision.
     if !check_only && matches!(provenance, Provenance::Unprovable { .. }) {
         return Err(UpdateError::Provenance { provenance });
     }
@@ -445,17 +360,14 @@ pub fn update(
             });
         }
         Some(std::cmp::Ordering::Less) => {
-            // Never downgrade. A build that is newer than the published release
-            // is a local or unreleased build, and the catalogue is not
-            // entitled to replace it.
+            // Never downgrade a newer local or unreleased build.
             return Err(UpdateError::NewerThanPublished {
                 current: CURRENT_VERSION.to_string(),
                 published,
             });
         }
         Some(std::cmp::Ordering::Greater) => {}
-        // The published side is always a plain release, so the side that
-        // cannot be ordered is this build.
+        // The published version is a plain release; only the local build may be unorderable.
         None => {
             return Err(UpdateError::Transaction {
                 detail: format!(
@@ -466,7 +378,7 @@ pub fn update(
         }
     }
 
-    // The binary is the one member that matters. The manifest may name more.
+    // Only the running binary is mutated, though the manifest may list more assets.
     let binary = artifacts
         .iter()
         .find(|artifact| artifact.destination == PRODUCT)
@@ -500,7 +412,6 @@ pub fn update(
     }
 }
 
-/// Dispatch only when the original install is proven to come from crates.io.
 fn execute_cargo_managed_update(
     root: &Path,
     source: &str,
@@ -533,11 +444,8 @@ fn execute_cargo_managed_update_with(
     execute_cargo_update_with(cargo, root, version, current_exe)
 }
 
-/// Update a Cargo-managed binary without replacing it through Eggup.
-///
-/// Unix permits Cargo's atomic replacement while this process continues to run.
-/// Windows does not have a qualified safe replacement path for a running image,
-/// so it receives an exact command handoff instead of a risky in-place attempt.
+/// Cargo replaces running binaries atomically on Unix. Windows uses an exact
+/// command handoff because it cannot safely replace a running image.
 fn execute_cargo_update_with(
     cargo: &std::ffi::OsStr,
     root: &Path,
@@ -619,7 +527,7 @@ fn execute_cargo_update_with(
     }
 }
 
-/// Construct Cargo's invocation without a shell, preserving the detected root.
+/// Construct Cargo's invocation without a shell, using the detected root.
 fn cargo_update_command(
     cargo: &std::ffi::OsStr,
     root: &Path,
@@ -636,7 +544,6 @@ fn cargo_update_command(
     command
 }
 
-/// A shell-ready exact command for platforms that need a safe handoff.
 fn cargo_update_hint(root: &Path, version: &str) -> String {
     #[cfg(unix)]
     let quoted_root = format!("'{}'", root.display().to_string().replace('\'', "'\\''"));
@@ -650,7 +557,6 @@ fn cargo_update_hint(root: &Path, version: &str) -> String {
     )
 }
 
-/// The base URL a release's assets are served from.
 fn release_base_url(settings: &UpdateSettings, version: Option<&str>) -> String {
     let repository = settings.repository.trim_matches('/');
     match version {
@@ -662,7 +568,7 @@ fn release_base_url(settings: &UpdateSettings, version: Option<&str>) -> String 
     }
 }
 
-/// Fetch a small document into memory.
+/// Fetch a document within the metadata byte limit.
 fn fetch_metadata(url: &str) -> Result<Vec<u8>, UpdateError> {
     let transport = transport()?;
     let request = AcquisitionRequest::new(url).map_err(|err| UpdateError::Catalogue {
@@ -687,7 +593,7 @@ fn fetch_metadata(url: &str) -> Result<Vec<u8>, UpdateError> {
     }
 }
 
-/// Download one artifact to `destination`.
+/// Download one artifact within `MAX_ARTIFACT_BYTES`.
 fn fetch_artifact(url: &str, destination: &Path) -> Result<u64, UpdateError> {
     let transport = transport()?;
     let request = AcquisitionRequest::new(url).map_err(|err| UpdateError::ReleaseEvidence {
@@ -709,7 +615,6 @@ fn fetch_artifact(url: &str, destination: &Path) -> Result<u64, UpdateError> {
     }
 }
 
-/// The transport every request goes out through.
 fn transport() -> Result<eggup_eggfetch::EggfetchTransport, UpdateError> {
     let config = eggup_eggfetch::EggfetchConfig::strict()
         .user_agent(USER_AGENT)
@@ -719,7 +624,7 @@ fn transport() -> Result<eggup_eggfetch::EggfetchTransport, UpdateError> {
     })
 }
 
-/// The bounds every fetch works within.
+/// Per-request transport and byte limits.
 fn limits() -> FetchLimits {
     FetchLimits {
         max_metadata_bytes: MAX_METADATA_BYTES,
@@ -729,12 +634,10 @@ fn limits() -> FetchLimits {
     }
 }
 
-/// A bounded description of an acquisition failure.
 fn describe(error: &AcquisitionError) -> String {
     format!("{error:?}")
 }
 
-/// Run the transaction: download, verify, validate, commit.
 fn execute(
     settings: &UpdateSettings,
     plan: &UpdatePlan,
@@ -822,9 +725,8 @@ fn execute(
                 detail: format!("release integrity verification failed: {err}"),
             })?;
 
-        // The candidate must identify itself as exactly the version the
-        // manifest named. This runs the acquired bytes, so it is the only
-        // check that the thing about to replace this process is really us.
+        // The acquired candidate must identify itself as the exact manifest
+        // version before it can replace this running process.
         let validator =
             ExactIdentityValidator::new(binary.member_id.clone(), expected_identity(&plan.release))
                 .args(["--version"]);
@@ -848,9 +750,7 @@ fn execute(
             })
     })();
 
-    // Cleanup runs on both the success and the failure path, so it is captured
-    // rather than propagated: the transaction's own outcome is the more
-    // important fact and must not be masked by a leftover temporary directory.
+    // Cleanup errors must not mask the transaction result on either path.
     let cleanup = std::fs::remove_dir_all(&staging)
         .err()
         .map(|err| err.to_string());
@@ -901,7 +801,6 @@ fn execute(
     }
 }
 
-/// What a disposition means in a sentence.
 fn disposition_claim(disposition: TransactionDisposition) -> &'static str {
     match disposition {
         TransactionDisposition::Committed => "committed",
@@ -919,11 +818,8 @@ fn expected_identity(version: &str) -> String {
     format!("{PRODUCT} {version}\n")
 }
 
-/// Create a private staging directory for this run.
-///
-/// The name is collision-resistant and the directory is created *fresh* — not
-/// with `create_dir_all`, which succeeds on an existing path — so one
-/// invocation never stages bytes into another's tree.
+/// Create a collision-resistant staging directory, fresh rather than with
+/// `create_dir_all`, so concurrent invocations cannot share a tree.
 fn staging_dir() -> Result<PathBuf, UpdateError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -958,9 +854,7 @@ fn staging_dir() -> Result<PathBuf, UpdateError> {
     Ok(unique)
 }
 
-/// Decide whether this installation may be updated in place.
 pub fn classify_provenance(current_exe: &Path) -> Provenance {
-    // A Cargo installation root owns the file when its own record says so.
     for root in cargo_roots_above(current_exe) {
         match read_cargo_record(&root) {
             CargoRecord::Recorded { version, source } => {
@@ -979,11 +873,8 @@ pub fn classify_provenance(current_exe: &Path) -> Provenance {
                 };
             }
             CargoRecord::Uninterpretable { detail } => {
-                // The record is there but could not be read. That is positive
-                // evidence that this directory is manager-sensitive, and the
-                // content that would settle ownership is exactly what could
-                // not be read. Failing open here would replace the file and
-                // leave Cargo's bookkeeping lying.
+                // An unreadable Cargo record leaves ownership uncertain;
+                // failing open could replace the binary and leave stale metadata.
                 return Provenance::Unprovable { detail };
             }
             CargoRecord::Absent | CargoRecord::DoesNotClaim => {}
@@ -1001,24 +892,16 @@ pub fn classify_provenance(current_exe: &Path) -> Provenance {
     }
 }
 
-/// What a Cargo installation root's own record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CargoRecord {
-    /// Cargo positively records this product in this root.
     Recorded { version: String, source: String },
-    /// The record is readable and does not claim this product.
     DoesNotClaim,
-    /// No record file at this root.
     Absent,
-    /// A record exists but could not be interpreted.
     Uninterpretable { detail: String },
 }
 
-/// Cargo installation roots that could own `path`, nearest first.
-///
-/// Cargo writes `ROOT/bin/<exe>` plus `ROOT/.crates.toml`, so each candidate is
-/// the parent of some ancestor `bin` directory. This is a *location* test only;
-/// it never grants ownership.
+/// Cargo installs `ROOT/bin/<exe>` beside `ROOT/.crates.toml`. These are only
+/// candidate roots; location never grants ownership.
 fn cargo_roots_above(path: &Path) -> Vec<PathBuf> {
     let Some(bin_dir) = path.parent() else {
         return Vec::new();
@@ -1031,7 +914,6 @@ fn cargo_roots_above(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Read a Cargo installation root's `.crates.toml` and report what it says.
 fn read_cargo_record(root: &Path) -> CargoRecord {
     let path = root.join(".crates.toml");
 
@@ -1156,7 +1038,6 @@ fn read_cargo_record(root: &Path) -> CargoRecord {
     }
 }
 
-/// Parse Cargo's `<package> <version> (<source>)` record key.
 fn parse_cargo_record_key(key: &str) -> Option<(String, String, String)> {
     let (package_version, source) = key.split_once(" (")?;
     let source = source.strip_suffix(')')?;
@@ -1207,10 +1088,8 @@ fn cargo_source_description(source: &str) -> &'static str {
     }
 }
 
-/// Compare two plain `X.Y.Z` versions.
-///
-/// `None` when either side is not a plain release, so a caller can never
-/// accidentally order a prerelease or a malformed string.
+/// Return `None` for non-release strings so prereleases and malformed values
+/// are never accidentally ordered.
 pub fn compare_release_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
     let parse = |value: &str| -> Option<[u64; 3]> {
         if !is_release_version(value) {
@@ -1226,7 +1105,6 @@ pub fn compare_release_versions(left: &str, right: &str) -> Option<std::cmp::Ord
     Some(parse(left)?.cmp(&parse(right)?))
 }
 
-/// A plain `X.Y.Z` release with no prerelease or build suffix.
 pub fn is_release_version(version: &str) -> bool {
     let mut parts = version.split('.');
     for _ in 0..3 {

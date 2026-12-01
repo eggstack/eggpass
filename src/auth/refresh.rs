@@ -1,12 +1,6 @@
-//! Keeping the access token fresh.
-//!
-//! Two rules govern this module:
-//!
-//! * Refresh **proactively**, a few minutes before the token expires, so a
-//!   request never fails because the token expired mid-flight.
-//! * Refresh **once**, even when several requests fail at the same moment. The
-//!   in-process mutex, shared credential-file lock, and re-read after locking
-//!   mean a burst of parallel 401s results in a single refresh.
+//! Refresh proactively before expiry and share concurrent refreshes. The
+//! in-process mutex, credential-file lock, and post-lock re-read coordinate
+//! callers across threads and processes.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -23,18 +17,12 @@ pub const REFRESH_SKEW_SECS: i64 = 5 * 60;
 /// A daemon refresh check should not hold shutdown open during an outage.
 const BACKGROUND_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Errors raised while obtaining a usable access token.
 #[derive(Debug)]
 pub enum TokenError {
-    /// There are no credentials on this machine.
     NotLoggedIn,
-    /// The credential store could not be read or written.
     Store(StoreError),
-    /// The shared refresh lock could not be acquired.
     Lock(std::io::Error),
-    /// The refresh request failed.
     Auth(AuthError),
-    /// The stored credentials carry no refresh token.
     NoRefreshToken,
 }
 
@@ -74,11 +62,8 @@ impl From<AuthError> for TokenError {
     }
 }
 
-/// Hands out usable access tokens.
-///
-/// One manager per provider: the credential file, OAuth client, and in-process
-/// refresh mutex are per provider. A sidecar file lock coordinates refreshes
-/// across processes without blocking a different provider.
+/// One manager per provider, with a per-provider mutex and a sidecar lock for
+/// coordination between the daemon and CLI.
 #[derive(Debug)]
 pub struct TokenManager {
     path: PathBuf,
@@ -99,7 +84,6 @@ impl crate::upstream::TokenProvider for TokenManager {
 }
 
 impl TokenManager {
-    /// Build a manager that stores one provider's credentials in `path`.
     pub fn new(path: PathBuf, client: OAuthClient) -> TokenManager {
         TokenManager {
             path,
@@ -110,15 +94,13 @@ impl TokenManager {
         }
     }
 
-    /// Build a manager that falls back to another file when ours is missing.
-    ///
-    /// This is how the official Grok CLI's credential file is imported.
+    /// Import the official Grok CLI credential file if ours is missing.
     pub fn with_import_source(mut self, source: Option<PathBuf>) -> TokenManager {
         self.import_source = source;
         self
     }
 
-    /// The credentials currently on disk, without refreshing anything.
+    /// Read credentials without triggering a refresh.
     pub fn current(&self) -> Result<Option<StoredAuth>, TokenError> {
         Ok(store::load_or_import(
             &self.path,
@@ -126,29 +108,20 @@ impl TokenManager {
         )?)
     }
 
-    /// An access token that is good to use right now.
-    ///
-    /// Refreshes the token first if it is about to expire.
+    /// Refresh first if the access token is about to expire.
     pub fn access_token(&self) -> Result<String, TokenError> {
         self.usable_auth(None)?
             .map(|auth| auth.access_token)
             .ok_or(TokenError::NotLoggedIn)
     }
 
-    /// Refresh the stored credentials when they are near expiry.
-    ///
-    /// A daemon can call this periodically, independently of provider traffic.
-    /// No credentials is not an error: the provider may not be signed in yet.
+    /// Called periodically by the daemon; missing credentials are not an error.
     pub fn refresh_if_needed(&self) -> Result<(), TokenError> {
         self.usable_auth(Some(BACKGROUND_REFRESH_TIMEOUT))
             .map(|_| ())
     }
 
-    /// Refresh the stored credentials now, even when the access token is fresh.
-    ///
-    /// Unlike [`refresh_if_needed`](Self::refresh_if_needed), this operation is
-    /// intended for an explicit user request and does not skip a refresh based
-    /// on the token's expiry time.
+    /// Force refresh even when the access token is still fresh.
     pub fn refresh_now(&self) -> Result<(), TokenError> {
         if self.current()?.is_none() {
             return Err(TokenError::NotLoggedIn);
@@ -161,7 +134,6 @@ impl TokenManager {
         self.refresh_locked(&guard, &auth, None).map(|_| ())
     }
 
-    /// Return current credentials after refreshing them when necessary.
     fn usable_auth(
         &self,
         refresh_timeout: Option<Duration>,
@@ -176,7 +148,7 @@ impl TokenManager {
 
         let guard = self.lock();
         let _process_guard = self.process_lock()?;
-        // Re-read after acquiring the locks in case another process refreshed.
+        // Re-read after locking to detect another process's refresh.
         let Some(auth) = self.current()? else {
             return Ok(None);
         };
@@ -188,10 +160,8 @@ impl TokenManager {
             .map(Some)
     }
 
-    /// Refresh after an upstream request was rejected with `401`.
-    ///
-    /// Only refreshes when the token that failed is still the current one, so
-    /// a burst of parallel requests cannot trigger a refresh stampede.
+    /// Refresh only if the rejected token is still current, avoiding a 401
+    /// refresh stampede.
     pub fn force_refresh(&self, failed_token: &str) -> Result<String, TokenError> {
         if self.current()?.is_none() {
             return Err(TokenError::NotLoggedIn);
@@ -203,14 +173,14 @@ impl TokenManager {
         };
 
         if auth.access_token != failed_token {
-            // Somebody already replaced the token; use theirs.
+            // Another caller refreshed already; use its token.
             return Ok(auth.access_token);
         }
 
         Ok(self.refresh_locked(&guard, &auth, None)?.access_token)
     }
 
-    /// Perform the refresh. The caller must hold the lock.
+    /// The caller must hold the refresh lock.
     fn refresh_locked(
         &self,
         _guard: &MutexGuard<'_, ()>,
@@ -221,8 +191,7 @@ impl TokenManager {
             return Err(TokenError::NoRefreshToken);
         };
 
-        // Sign in with ChatGPT issues a client id during registration, and the
-        // refresh has to present that id rather than the entrypoint.
+        // OpenAI refreshes must present the issued client ID, not the entrypoint.
         let client_id = if current.client_id.is_empty() {
             self.client.client_id().to_string()
         } else {
@@ -241,8 +210,7 @@ impl TokenManager {
         Ok(refreshed)
     }
 
-    /// Lock the credential file across processes so the daemon and CLI cannot
-    /// use the same rotating refresh token at the same time.
+    /// Prevent the daemon and CLI from rotating the same refresh token at once.
     fn process_lock(&self) -> Result<File, TokenError> {
         let Some(file_name) = self.path.file_name() else {
             return Err(TokenError::Lock(std::io::Error::new(
@@ -271,8 +239,7 @@ impl TokenManager {
         Ok(file)
     }
 
-    /// Take the in-process lock, ignoring poisoning — a panic elsewhere must not
-    /// stop the proxy from refreshing its token.
+    /// Ignore lock poisoning so an unrelated panic cannot stop token refresh.
     fn lock(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -316,12 +283,10 @@ pub fn merge_refreshed(current: &StoredAuth, tokens: &TokenSet) -> StoredAuth {
     }
 }
 
-/// The default client id, used when the stored credentials do not name one.
 fn client_id_default() -> String {
     super::DEFAULT_CLIENT_ID.to_string()
 }
 
-/// The default issuer, used when the stored credentials do not name one.
 fn issuer_default() -> String {
     super::DEFAULT_ISSUER.to_string()
 }
@@ -383,8 +348,8 @@ mod tests {
     fn local_token_manager(path: &std::path::Path) -> TokenManager {
         let config = crate::config::Config::default();
         let mut spec = crate::provider::spec_for(crate::provider::ProviderId::OpenAi, &config);
-        // Keep any accidental refresh attempt on loopback; these tests never
-        // send credentials to a real provider.
+        // Keep test refresh traffic on loopback; never send credentials to a
+        // real provider.
         spec.issuer = "http://127.0.0.1:9".to_string();
         let client = OAuthClient::for_provider(&spec, &spec.entry_client_id);
         TokenManager::new(path.to_path_buf(), client)

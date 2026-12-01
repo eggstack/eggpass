@@ -1,11 +1,5 @@
-//! The upstream client.
-//!
-//! One client per provider. The provider's spec says where the requests go
-//! and which headers it needs; everything else is the same for every provider.
-//!
-//! The model catalogue is not cached or compiled in. Each `GET /v1/models`
-//! fetches live lists from signed-in providers; availability and normalization
-//! determine which models appear.
+//! One upstream client per provider uses its specification for URLs and headers.
+//! Model lists are fetched live from signed-in providers for each `GET /v1/models`.
 
 use std::io::Read;
 use std::time::Duration;
@@ -13,7 +7,6 @@ use std::time::Duration;
 use crate::auth::refresh::TokenError;
 use crate::provider::ProviderSpec;
 
-/// The HTTP methods we forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -51,21 +44,14 @@ impl From<TokenError> for UpstreamError {
     }
 }
 
-/// Something that can hand out an access token.
 pub trait TokenProvider {
-    /// A token that is good to use right now.
     fn token(&self) -> Result<String, TokenError>;
-    /// A fresh token, after the given one was rejected.
     fn refresh(&self, failed_token: &str) -> Result<String, TokenError>;
 }
 
-/// A response from the upstream.
 pub struct UpstreamResponse {
-    /// The HTTP status code.
     pub status: u16,
-    /// The response headers.
     pub headers: Vec<(String, String)>,
-    /// The response body, as a stream.
     pub body: Box<dyn Read + Send + 'static>,
 }
 
@@ -78,7 +64,6 @@ impl UpstreamResponse {
             .map(|(_, value)| value.as_str())
     }
 
-    /// Read the whole body into memory.
     pub fn read_to_vec(&mut self) -> std::io::Result<Vec<u8>> {
         let mut buffer = Vec::new();
         self.body.read_to_end(&mut buffer)?;
@@ -86,8 +71,6 @@ impl UpstreamResponse {
     }
 }
 
-/// Attach the forwarded headers, the bearer token and the upstream's own
-/// headers to a request.
 fn add_headers<B>(
     mut request: ureq::RequestBuilder<B>,
     headers: &[(String, String)],
@@ -109,7 +92,6 @@ fn add_headers<B>(
     request
 }
 
-/// A client for one provider.
 #[derive(Debug, Clone)]
 pub struct UpstreamClient {
     base_url: String,
@@ -118,23 +100,17 @@ pub struct UpstreamClient {
 }
 
 impl UpstreamClient {
-    /// Build a client for a provider.
     pub fn new(spec: &ProviderSpec) -> UpstreamClient {
         UpstreamClient::with_timeouts(spec, crate::config::Timeouts::default())
     }
 
-    /// Build a client for a provider, with explicit timeouts.
     pub fn with_timeouts(spec: &ProviderSpec, timeouts: crate::config::Timeouts) -> UpstreamClient {
         UpstreamClient::for_endpoint(&spec.base_url, &spec.extra_headers, timeouts)
     }
 
-    /// Build a client for an endpoint that is not the provider's inference base.
-    ///
-    /// Some provider endpoints do not live on the inference base URL — x.ai's
-    /// billing endpoint lives on the CLI proxy whatever the configured
-    /// upstream is — and some need headers the inference request does not
-    /// carry. This builds a client for such an endpoint without touching the
-    /// provider's spec.
+    /// Some endpoints use a different origin or headers. x.ai billing always
+    /// uses the CLI proxy regardless of configured upstream; provider specs stay
+    /// unchanged.
     pub fn for_endpoint(
         base_url: &str,
         extra: &[(&'static str, String)],
@@ -155,10 +131,8 @@ impl UpstreamClient {
         }
     }
 
-    /// The origin requests are actually sent to.
-    ///
-    /// A report names this rather than the configured value, so a recorded
-    /// result says which origin answered.
+    /// Reports use the actual origin, not the configured value, to identify
+    /// which origin answered.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -212,8 +186,7 @@ impl UpstreamClient {
     }
 }
 
-/// Send a request, refreshing the token and retrying once if the upstream says
-/// the token is no good.
+/// Refresh the token and retry once if the upstream rejects it.
 pub fn send_with_auth(
     upstream: &UpstreamClient,
     tokens: &dyn TokenProvider,
@@ -236,13 +209,8 @@ pub fn send_with_auth(
     upstream.send(method, path, headers, body, &refreshed)
 }
 
-/// Headers that must never be forwarded to the upstream.
-///
-/// The client's own credentials live here — they must not reach x.ai.
-///
-/// The provider-owned headers are here too. They describe the Grok Build client
-/// that the proxy speaks for, so a client that sets them must not be able to
-/// make the proxy claim to be something it is not.
+/// Never forward client credentials or provider-owned identity headers.
+/// Otherwise a client could make the proxy impersonate another client.
 pub const STRIPPED_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
@@ -260,10 +228,8 @@ pub const STRIPPED_HEADERS: &[&str] = &[
     "x-grok-client-identifier",
 ];
 
-/// Header prefixes that must never be forwarded to the upstream.
 pub const STRIPPED_HEADER_PREFIXES: &[&str] = &["x-api-key-", "x-forwarded-", "cf-"];
 
-/// Remove the headers that must not reach the upstream.
 pub fn sanitize_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
@@ -272,7 +238,6 @@ pub fn sanitize_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether a header must be stripped.
 pub fn is_stripped(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     if STRIPPED_HEADERS.contains(&lowered.as_str()) {
@@ -283,10 +248,7 @@ pub fn is_stripped(name: &str) -> bool {
         .any(|prefix| lowered.starts_with(prefix))
 }
 
-/// Normalise a request target so the upstream always sees `/v1/...`.
-///
-/// Accepts both `/chat/completions` and `/v1/chat/completions`, and drops the
-/// `key` query parameter, which is ours rather than the upstream's.
+/// Accept unprefixed or `/v1/...` paths and drop the local `key` query parameter.
 pub fn normalize_target(target: &str) -> (String, String) {
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path, query),
@@ -298,7 +260,6 @@ pub fn normalize_target(target: &str) -> (String, String) {
     (path, query)
 }
 
-/// Normalise a path so it starts with `/v1`.
 pub fn normalize_path(path: &str) -> String {
     let trimmed = path.trim_start_matches('/');
     let trimmed = match trimmed.strip_prefix("v1") {
@@ -309,7 +270,6 @@ pub fn normalize_path(path: &str) -> String {
     format!("/v1/{trimmed}")
 }
 
-/// Remove the `key` parameter from a query string.
 pub fn strip_key_parameter(query: &str) -> String {
     if query.is_empty() {
         return String::new();
@@ -324,7 +284,6 @@ pub fn strip_key_parameter(query: &str) -> String {
         .join("&")
 }
 
-/// Join a normalised path and a query string into an upstream path.
 pub fn build_path(path: &str, query: &str) -> String {
     if query.is_empty() {
         path.to_string()
@@ -333,7 +292,6 @@ pub fn build_path(path: &str, query: &str) -> String {
     }
 }
 
-/// Whether a dotted version number is at least as new as another.
 pub fn version_is_at_least(version: &str, floor: &str) -> bool {
     fn parts(value: &str) -> Vec<u32> {
         value

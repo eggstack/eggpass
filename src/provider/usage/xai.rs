@@ -1,20 +1,7 @@
-//! The x.ai usage collector.
-//!
-//! x.ai's CLI proxy exposes the consumer subscription pool at
-//! `GET /v1/billing?format=credits`, with the same OAuth token `eggpass`
-//! already stores. The endpoint is not a separately guaranteed public API —
-//! it is part of an internal CLI proxy — so everything here treats every
-//! field as optional and reports `unavailable` rather than a wrong number.
-//!
-//! Two facts shape the parsing:
-//!
-//! * The response is **proto3 JSON**, which omits zero-valued scalars. A
-//!   missing `creditUsagePercent` therefore means "the provider did not say",
-//!   not "zero per cent used".
-//! * `format=credits` is **not optional**. Without it the endpoint answers
-//!   with the deprecated shape (`monthlyLimit`, `used`, `history[]`), which
-//!   carries no percentage at all. That shape is deliberately not parsed: a
-//!   number derived from a deprecated shape would be a guess.
+//! x.ai's CLI proxy exposes subscription quota at
+//! `GET /v1/billing?format=credits`; the internal endpoint's fields are
+//! optional. Proto3 omissions mean unknown, and its deprecated unformatted
+//! response has no percentage, so it is not parsed.
 
 use serde_json::Value;
 
@@ -25,39 +12,23 @@ use crate::provider::usage::{
 use crate::timeutil;
 use crate::upstream::{Method, UpstreamClient, UpstreamError, send_with_auth};
 
-/// The origin the billing endpoint lives on.
-///
-/// The billing endpoint is **not** the configured upstream: it lives on the
-/// CLI proxy whatever the configuration says, because it reports the
-/// consumer subscription rather than the API tier.
+/// Billing always uses the CLI proxy, not the configured inference upstream.
 pub const BILLING_BASE_URL: &str = "https://cli-chat-proxy.grok.com";
 
-/// The path of the billing endpoint, with the format that selects the current
-/// shape.
 pub const BILLING_PATH: &str = "/v1/billing?format=credits";
 
-/// The full billing URL.
 pub const BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 
-/// The path of the settings endpoint, which carries the plan name.
 pub const SETTINGS_PATH: &str = "/v1/settings";
 
-/// The full settings URL.
 pub const SETTINGS_URL: &str = "https://cli-chat-proxy.grok.com/v1/settings";
 
-/// The token header the CLI proxy's own auth middleware names.
 pub const TOKEN_AUTH_HEADER: &str = "X-XAI-Token-Auth";
 
-/// The value the CLI proxy expects in the token header.
 pub const TOKEN_AUTH_VALUE: &str = "xai-grok-cli";
 
-/// The note that says which pool the number belongs to.
-///
-/// On the default `api` upstream, `eggpass`'s inference is metered against
-/// the standard xAI API tier and does **not** draw from the consumer
-/// subscription the billing endpoint reports. A user who reads "40 % used" and
-/// then watches their API bill has been misled by the tool, so the caption
-/// says which pool it is.
+/// Clarify that the consumer subscription quota is separate from API-tier
+/// inference charges.
 pub fn caption(upstream: crate::config::Upstream) -> &'static str {
     match upstream {
         crate::config::Upstream::Build => "This is the pool `eggpass` draws from.",
@@ -67,8 +38,7 @@ pub fn caption(upstream: crate::config::Upstream) -> &'static str {
     }
 }
 
-/// Collect usage with an explicit timeout and endpoint, preserving timeout
-/// classification for the daemon's finite retry policy.
+/// Preserve timeout classification for the daemon's finite retry policy.
 pub fn collect_detailed(
     tokens: &crate::auth::refresh::TokenManager,
     timeouts: crate::config::Timeouts,
@@ -162,13 +132,8 @@ fn is_timeout_message(message: &str) -> bool {
     message.contains("timed out") || message.contains("timeout")
 }
 
-/// The headers the billing request carries.
-///
-/// The official client's billing request sends the bearer token, the token
-/// header, `Accept`, the client version and the user id. It does **not** send
-/// `x-grok-client-identifier` or `x-authenticateresponse`: those belong to
-/// proxy-routed inference, not to billing, and `eggpass`'s own provider spec
-/// attaches the identifier to inference requests.
+/// Billing sends the bearer token, token header, client version, and user ID,
+/// not inference-only `x-grok-client-identifier` or `x-authenticateresponse`.
 fn headers(tokens: &crate::auth::refresh::TokenManager) -> Vec<(&'static str, String)> {
     let mut headers = vec![
         (TOKEN_AUTH_HEADER, TOKEN_AUTH_VALUE.to_string()),
@@ -179,8 +144,7 @@ fn headers(tokens: &crate::auth::refresh::TokenManager) -> Vec<(&'static str, St
         ),
     ];
 
-    // The official client sends the user id; it is not required here, but it
-    // costs nothing and the proxy is happier with it.
+    // The proxy accepts this optional user ID as client metadata.
     if let Some(user_id) = tokens
         .current()
         .ok()
@@ -193,9 +157,7 @@ fn headers(tokens: &crate::auth::refresh::TokenManager) -> Vec<(&'static str, St
     headers
 }
 
-/// The plan name, from the settings endpoint.
-///
-/// Best effort: any failure means no plan name, not a failed report.
+/// Read the plan name; failures are nonfatal.
 fn fetch_plan(
     client: &UpstreamClient,
     tokens: &crate::auth::refresh::TokenManager,
@@ -209,9 +171,6 @@ fn fetch_plan(
     parse_settings(&body)
 }
 
-/// Parse the billing body into a report.
-///
-/// The function is pure, so every rule below is tested without a network.
 pub fn parse_billing(body: &[u8]) -> Result<UsageReport, UsageError> {
     let value: Value = serde_json::from_slice(body).map_err(|err| UsageError::Malformed {
         field: "the response body".to_string(),
@@ -227,8 +186,7 @@ pub fn parse_billing(body: &[u8]) -> Result<UsageReport, UsageError> {
         state: None,
     };
 
-    // `config` may be null, or absent entirely. Both mean the provider said
-    // nothing, and both are legal.
+    // A null or missing config means no quota data was reported.
     let Some(config) = value.get("config").filter(|config| config.is_object()) else {
         return Ok(report);
     };
@@ -239,7 +197,7 @@ pub fn parse_billing(body: &[u8]) -> Result<UsageReport, UsageError> {
     ) {
         Ok(value) => value,
         Err(err) => {
-            // The field path is logged; the body never is.
+            // Log the field path only, never the response body.
             crate::logging::warn(&format!("billing response: {err}"));
             None
         }
@@ -256,8 +214,7 @@ pub fn parse_billing(body: &[u8]) -> Result<UsageReport, UsageError> {
         None => WindowLabel::Other(String::new()),
     };
 
-    // The reset time comes from the current period, and falls back to the
-    // billing period when there is no current period.
+    // Prefer the current period's reset time, then the billing period's.
     let resets_at = period
         .and_then(|period| period.get("end"))
         .and_then(Value::as_str)
@@ -283,10 +240,7 @@ pub fn parse_billing(body: &[u8]) -> Result<UsageReport, UsageError> {
     Ok(report)
 }
 
-/// Read the plan name from the settings body.
-///
-/// The field is read at the top level, and one level down, because the
-/// settings endpoint nests its answers differently from the billing one.
+/// Settings may return the plan name at the root or under `config`.
 pub fn parse_settings(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let tier = find_tier(&value)?;
@@ -297,7 +251,6 @@ pub fn parse_settings(body: &[u8]) -> Option<String> {
     Some(tier.to_string())
 }
 
-/// Find `subscription_tier_display` in the settings body.
 fn find_tier(value: &Value) -> Option<&str> {
     const FIELD: &str = "subscription_tier_display";
 
@@ -315,16 +268,13 @@ fn find_tier(value: &Value) -> Option<&str> {
     None
 }
 
-/// Read a percentage, keeping "not said" apart from zero.
-///
-/// A value outside 0–100 is malformed rather than clamped: clamping would
-/// invent a number the provider did not give.
+/// Reject values outside 0–100 rather than inventing a clamped percentage.
 fn read_percent(value: Option<&Value>, field: &str) -> Result<Option<f64>, UsageError> {
     let Some(value) = value else {
         return Ok(None);
     };
 
-    // An explicit null is the same as an omission: the provider did not say.
+    // Null and omission both mean the provider did not report a value.
     if value.is_null() {
         return Ok(None);
     }
@@ -343,9 +293,8 @@ fn read_percent(value: Option<&Value>, field: &str) -> Result<Option<f64>, Usage
         });
     }
 
-    // Proto3 omits a zero-valued scalar, so a zero here is indistinguishable
-    // from an omission. Both mean "the provider did not say", and neither may
-    // be shown as "0 % used".
+    // Proto3 omits zero-valued scalars, so this zero is indistinguishable
+    // from an unreported percentage.
     if number == 0.0 {
         return Ok(None);
     }
@@ -353,7 +302,6 @@ fn read_percent(value: Option<&Value>, field: &str) -> Result<Option<f64>, Usage
     Ok(Some(number))
 }
 
-/// Read the per-product breakdown.
 fn read_products(value: Option<&Value>) -> Vec<ProductUsage> {
     const FIELD: &str = "config.productUsage[].usagePercent";
 
@@ -380,13 +328,8 @@ fn read_products(value: Option<&Value>) -> Vec<ProductUsage> {
         .collect()
 }
 
-/// Read the purchased credit.
-///
-/// The proto3 rule applies twice, in opposite directions:
-///
-/// * `prepaidBalance` **absent** means unknown.
-/// * `prepaidBalance` **present** with no `val` means **zero**, because `val`
-///   is omitted when it is zero.
+/// An absent `prepaidBalance` is unknown; a present balance with missing `val`
+/// is zero because proto3 omits zero-valued scalars.
 fn read_credits(config: &Value) -> Option<Credits> {
     let prepaid_cents = read_cents(config.get("prepaidBalance"));
     let on_demand_used_cents = read_cents(config.get("onDemandUsed"));
@@ -403,7 +346,6 @@ fn read_credits(config: &Value) -> Option<Credits> {
     })
 }
 
-/// Read one credit amount, in cents.
 fn read_cents(value: Option<&Value>) -> Option<i64> {
     let value = value?;
     if !value.is_object() {
@@ -411,8 +353,7 @@ fn read_cents(value: Option<&Value>) -> Option<i64> {
     }
 
     match value.get("val") {
-        // Present, but without a value: the amount is zero. An explicit null
-        // says the same thing.
+        // Missing `val` in a present credit object means zero.
         None => Some(0),
         Some(number) if number.is_null() => Some(0),
         Some(number) => {
@@ -427,11 +368,7 @@ fn read_cents(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// Read the provider's own statement about the allowance.
-///
-/// Only an explicit field counts. A percentage of 100 % is not a state: it is
-/// a percentage that happens to be 100, and inferring "limit reached" from it
-/// would be an inference.
+/// Use only explicit states; 100% usage does not imply a limit-reached state.
 fn read_state(config: &Value) -> Option<QuotaState> {
     match config.get("isUnifiedBillingUser") {
         Some(Value::Bool(false)) => Some(QuotaState::NotEligible),
@@ -439,11 +376,7 @@ fn read_state(config: &Value) -> Option<QuotaState> {
     }
 }
 
-/// The window label for a period type.
-///
-/// The type is a proto enum name, so it is matched on the suffix: a
-/// differently-prefixed `SOMETHING_WEEKLY` is still weekly, and an
-/// unrecognised type is kept verbatim rather than guessed at.
+/// Match known period suffixes and preserve unknown enum values verbatim.
 fn window_label(raw: &str) -> WindowLabel {
     let suffix = raw.rsplit('_').next().unwrap_or(raw);
     match suffix.to_ascii_uppercase().as_str() {
@@ -454,7 +387,6 @@ fn window_label(raw: &str) -> WindowLabel {
     }
 }
 
-/// Describe an upstream failure in one line.
 fn describe(err: &UpstreamError) -> String {
     match err {
         UpstreamError::Network(message) => {
@@ -490,15 +422,11 @@ mod tests {
         assert_eq!(report.windows.len(), 1);
         assert_eq!(report.windows[0].used_percent, Some(1.0));
         assert!(matches!(report.windows[0].label, WindowLabel::Weekly));
-        // The literal, not the parser's own answer to the same question:
-        // `2026-11-20T03:07:08Z` is 1795144028 seconds after the epoch.
         assert_eq!(report.windows[0].resets_at, Some(1_795_144_028));
 
-        // The prepaid balance was zero, and zero is still zero.
         let credits = report.credits.expect("the payload carries a balance");
         assert_eq!(credits.prepaid_cents, Some(0));
 
-        // A unified billing user has no state to report.
         assert!(report.state.is_none());
     }
 
@@ -511,8 +439,6 @@ mod tests {
 
     #[test]
     fn a_zero_percentage_is_the_same_as_a_missing_one() {
-        // Proto3 omits a zero-valued scalar, so the wire never carries one.
-        // If it ever does, it still does not mean "the provider said zero".
         let body = br#"{"config":{"creditUsagePercent":0.0}}"#;
         let report = parse_billing(body).unwrap();
         assert_eq!(report.windows[0].used_percent, None);
@@ -577,8 +503,6 @@ mod tests {
 
     #[test]
     fn a_null_value_is_the_same_as_an_absent_one() {
-        // Proto3 omits a zero-valued scalar, so a null never turns up. If one
-        // does, it says the same thing as the omission.
         let body = br#"{"config":{"creditUsagePercent":null,"prepaidBalance":{"val":null}}}"#;
         let report = parse_billing(body).unwrap();
         assert_eq!(report.windows[0].used_percent, None);
@@ -605,7 +529,6 @@ mod tests {
 
     #[test]
     fn a_percentage_out_of_range_names_the_field() {
-        // The parser drops the number; the diagnostic says which field it was.
         let body = br#"{"config":{"creditUsagePercent":100.5}}"#;
         let report = parse_billing(body).unwrap();
         assert_eq!(report.windows[0].used_percent, None);
@@ -644,7 +567,6 @@ mod tests {
 
     #[test]
     fn an_offset_timestamp_is_parsed() {
-        // The microseconds and the explicit offset do not move the second.
         let body = br#"{"config":{"currentPeriod":{"end":"2026-11-20T03:07:08.930537+00:00"}}}"#;
         let report = parse_billing(body).unwrap();
         assert_eq!(report.windows[0].resets_at, Some(1_795_144_028));

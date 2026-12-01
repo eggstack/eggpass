@@ -1,19 +1,6 @@
-//! Measuring a provider media endpoint directly, outside the proxy.
-//!
-//! `scripts/probe-media-endpoints.sh` asks the running daemon, so it measures
-//! the proxy's own enablement: a path that no provider spec declares is
-//! answered with the proxy's `404` before any upstream request is made. That
-//! answers "is the route on?" and never "will the provider serve it".
-//!
-//! This module asks the provider. It sends one request through the same
-//! UpstreamClient and the same token manager the daemon uses, then records the
-//! status, the content type, the byte count, and — from a JSON body — only
-//! `error.type` and `error.code`. The body itself is dropped and scrubbed: a
-//! successful image answer carries the generated image, and an error body can
-//! carry account detail, so neither is printed, stored, or serialized.
-//!
-//! The candidates live here rather than in a provider spec's declared route
-//! list, so building this subcommand cannot enable a route.
+//! Probe candidate media endpoints directly; this cannot enable proxy routes.
+//! Responses are reduced to metadata and error type/code, then dropped and
+//! scrubbed because they may contain images or account details.
 
 use serde::Serialize;
 use zeroize::Zeroize;
@@ -21,27 +8,17 @@ use zeroize::Zeroize;
 use crate::provider::{ProviderId, content_type_matches};
 use crate::upstream::{Method, TokenProvider, UpstreamClient, UpstreamError, send_with_auth};
 
-/// A provider endpoint that may be enabled once a probe confirms it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
-    /// The provider that serves the endpoint.
     pub provider: ProviderId,
-    /// The HTTP method the endpoint takes.
     pub method: Method,
-    /// The path, including the `/v1` prefix.
     pub path: &'static str,
-    /// The content types a usable answer is expected to carry.
     pub response_types: &'static [&'static str],
 }
 
 impl Candidate {
-    /// The smallest request the endpoint accepts.
-    ///
-    /// The model is the only field that varies, and it has already been
-    /// checked against valid_model_slug, so it needs no escaping. The shape is
-    /// per provider because the two documents differ: x.ai's image guide shows
-    /// `model` and `prompt` and answers `400` to an OpenAI-shaped `size`, which is
-    /// how the first live probe of that endpoint was misread.
+    /// The model is validated; request shapes differ because x.ai rejects an
+    /// OpenAI-shaped `size` field.
     fn default_body(&self, model: &str) -> Vec<u8> {
         let body = match self.provider {
             ProviderId::Xai => serde_json::json!({
@@ -60,10 +37,6 @@ impl Candidate {
     }
 }
 
-/// The media candidate for a provider.
-///
-/// One candidate per provider. A candidate that a probe does not confirm stays
-/// here; it never reaches a provider spec.
 pub fn candidate(provider: ProviderId) -> Candidate {
     Candidate {
         provider,
@@ -73,16 +46,12 @@ pub fn candidate(provider: ProviderId) -> Candidate {
     }
 }
 
-/// Whether an explicit path flag names the provider's candidate.
 pub fn matches_path(candidate: Candidate, path: &str) -> bool {
     crate::upstream::normalize_path(path) == crate::upstream::normalize_path(candidate.path)
 }
 
-/// Whether a model slug is safe to place in a request body.
-///
-/// The rule the probe script applies: letters, digits, dot, underscore, and
-/// hyphen. The slug is interpolated into a JSON document, so a quote, a space,
-/// or a brace is refused rather than escaped.
+/// Slugs are interpolated into JSON, so only letters, digits, dot, underscore,
+/// and hyphen are accepted.
 pub fn valid_model_slug(model: &str) -> bool {
     !model.is_empty()
         && model.chars().all(|character| {
@@ -90,8 +59,6 @@ pub fn valid_model_slug(model: &str) -> bool {
         })
 }
 
-/// The request body to send: the caller's, with the named model enforced, or
-/// the candidate's smallest valid request.
 pub fn request_body(
     candidate: Candidate,
     model: &str,
@@ -113,8 +80,7 @@ pub fn request_body(
         ));
     };
 
-    // One source of truth for the model: the report names what was sent, so
-    // the body cannot disagree with it.
+    // Keep the reported model identical to the one sent in the body.
     object.insert(
         "model".to_string(),
         serde_json::Value::String(model.to_string()),
@@ -123,23 +89,17 @@ pub fn request_body(
         .map_err(|err| ProbeError::InvalidBody(err.to_string()))
 }
 
-/// Why a probe could not produce a report.
 #[derive(Debug)]
 pub enum ProbeError {
     /// No usable credential for this provider on this machine.
     NotSignedIn(String),
-    /// The request did not complete.
     Transport {
-        /// Which upstream error variant this was.
         variant: &'static str,
         /// The error's own description, with no body and no token.
         detail: String,
     },
-    /// The connection completed but the response body could not be read.
     UnreadableBody(String),
-    /// The model slug is not a slug, so it was not placed in a body.
     InvalidModel(String),
-    /// A supplied request body is not a JSON object.
     InvalidBody(String),
 }
 
@@ -182,45 +142,26 @@ impl From<UpstreamError> for ProbeError {
     }
 }
 
-/// What a probe measured.
-///
-/// Every field is metadata. There is no request body, response body, prompt,
-/// token, or header here, and there is no field that would hold one.
+/// Probe metadata only. Request/response bodies, prompts, tokens, and headers
+/// are never retained in the report.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
-    /// The provider the request was sent to.
     pub provider: ProviderId,
-    /// The path that was sent.
     pub candidate_path: &'static str,
-    /// How the measurement was obtained.
     pub probe_method: &'static str,
-    /// The model slug that was sent.
     pub request_model: String,
-    /// The configured upstream, for a provider that has one.
     pub auth_mode: Option<String>,
-    /// The origin the request went to, as the client holds it.
     pub upstream_origin: String,
-    /// The HTTP status the provider answered with.
     pub http_status: u16,
-    /// The provider's content type, when it sent one.
     pub content_type: Option<String>,
-    /// How many bytes the provider answered with.
     pub response_bytes: u64,
-    /// Whether a 2xx answer carried a content type the route would accept.
     pub content_type_accepted: Option<bool>,
-    /// `error.type` from a JSON body, when there was one.
     pub upstream_error_type: Option<String>,
-    /// `error.code` from a JSON body, when there was one.
     pub upstream_error_code: Option<String>,
-    /// Where the result came from. Always the provider: nothing is proxied.
     pub signal_source: &'static str,
-    /// What the result measures.
     pub measured: &'static str,
-    /// Whether the result is a provider-side signal.
     pub provider_signal: bool,
-    /// Whether an upstream was contacted at all.
     pub upstream_contacted: bool,
-    /// The UTC date the probe ran.
     pub captured_on: String,
 }
 
@@ -248,7 +189,6 @@ pub const REPORT_KEYS: &[&str] = &[
     "captured_on",
 ];
 
-/// Send one probe request and report what came back.
 pub fn probe(
     client: &UpstreamClient,
     tokens: &dyn TokenProvider,
@@ -278,9 +218,7 @@ pub fn probe(
 
     let (upstream_error_type, upstream_error_code) = error_fields(&body);
     let response_bytes = body.len() as u64;
-    // Only the two error fields survive. Nothing else in the body is kept,
-    // printed, or serialized, and the bytes are scrubbed before the buffer is
-    // released.
+    // Keep only error type/code, then scrub the response body buffer.
     body.zeroize();
 
     let content_type_accepted = (200..300)
@@ -308,13 +246,8 @@ pub fn probe(
     })
 }
 
-/// The two error fields a JSON body may carry.
-///
-/// Two shapes are read. OpenAI nests them under an `error` object. The x.ai API
-/// puts a `code` at the top level beside a string `error`, which the first live
-/// probe showed: reading only the nested shape reported nothing for a refusal
-/// that did name its reason. A null now means neither shape carried the field,
-/// not that the body was unread.
+/// Read OpenAI's nested error fields and x.ai's top-level `code` beside its
+/// string `error`; `None` means neither shape supplied the field.
 fn error_fields(body: &[u8]) -> (Option<String>, Option<String>) {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return (None, None);
@@ -331,7 +264,6 @@ fn error_fields(body: &[u8]) -> (Option<String>, Option<String>) {
     )
 }
 
-/// How a content-type verdict reads in the table.
 fn accepted_text(accepted: Option<bool>) -> &'static str {
     match accepted {
         Some(true) => "yes",
@@ -340,7 +272,6 @@ fn accepted_text(accepted: Option<bool>) -> &'static str {
     }
 }
 
-/// Render a report as an aligned label/value table.
 pub fn render(report: &Report) -> String {
     let text = |value: &Option<String>| value.clone().unwrap_or_else(|| "-".to_string());
     let rows: [(&str, String); 17] = [
@@ -366,8 +297,7 @@ pub fn render(report: &Report) -> String {
         ("captured_on", report.captured_on.clone()),
     ];
 
-    // The table and the JSON must name the same fields, or a reader of one
-    // form would learn less than a reader of the other.
+    // Keep table keys aligned with the JSON report keys.
     debug_assert_eq!(
         rows.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
         REPORT_KEYS.to_vec(),
@@ -381,7 +311,6 @@ pub fn render(report: &Report) -> String {
     out
 }
 
-/// The UTC date, for the record.
 fn today() -> String {
     crate::timeutil::format_rfc3339(crate::timeutil::now_unix())[..10].to_string()
 }
@@ -396,7 +325,6 @@ mod tests {
     use crate::auth::refresh::TokenError;
     use crate::config::Timeouts;
 
-    /// A request the stub provider received.
     #[derive(Debug, Clone)]
     struct Seen {
         method: String,
@@ -414,10 +342,7 @@ mod tests {
         }
     }
 
-    /// A stub provider listening on loopback.
-    ///
-    /// Every probe here points at this stub, so no test touches a real
-    /// provider, a real credential, or the network.
+    /// Loopback stub: tests never contact a real provider or use credentials.
     struct Stub {
         port: u16,
         seen: Arc<Mutex<Vec<Seen>>>,
@@ -456,7 +381,6 @@ mod tests {
         }
     }
 
-    /// Serve one request and answer with the fixed reply.
     fn serve(
         mut stream: std::net::TcpStream,
         sink: Arc<Mutex<Vec<Seen>>>,
@@ -512,7 +436,6 @@ mod tests {
         stream.flush()
     }
 
-    /// A token provider that always hands out a token.
     struct FixedToken(&'static str);
 
     impl TokenProvider for FixedToken {
@@ -525,7 +448,6 @@ mod tests {
         }
     }
 
-    /// A token provider for a machine with no credential.
     struct NoToken;
 
     impl TokenProvider for NoToken {
@@ -626,14 +548,11 @@ mod tests {
             );
         }
 
-        // The auth helper refreshes once after a 401 and sends again.
         assert_eq!(stub.seen().len(), 2);
     }
 
     #[test]
     fn a_top_level_code_is_read_when_the_error_is_a_string() {
-        // x.ai answers with a top-level `code` beside a string `error`. Reading
-        // only a nested `error.type`/`error.code` left a live 400 unattributable.
         let body = r#"{"code":"invalid_request_error","error":"SECRETMESSAGE"}"#;
         let stub = Stub::start(400, Some("application/json"), body);
         let report = probe_xai(&stub, "grok-imagine-image-2.0").expect("the probe reports");
@@ -665,9 +584,7 @@ mod tests {
         );
         assert_eq!(report.content_type_accepted, None);
 
-        // A 404 names either the model or the path. The report says which
-        // model was sent and stops there; it does not turn the status into a
-        // claim about the endpoint.
+        // A 404 cannot distinguish an unknown model from an unsupported path.
         assert_eq!(report.request_model, "not-a-model");
         let table = render(&report).to_ascii_lowercase();
         assert!(!table.contains("unsupported"), "{table}");

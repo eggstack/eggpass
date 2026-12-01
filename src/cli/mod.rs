@@ -1,5 +1,3 @@
-//! Command dispatch and the shared command context.
-
 pub mod args;
 pub mod commands;
 pub mod prompt;
@@ -9,28 +7,20 @@ use crate::paths::Paths;
 
 pub use args::{Cli, Command};
 
-/// Everything a command needs to do its job.
 #[derive(Debug)]
 pub struct Context {
-    /// Where the files live.
     pub paths: Paths,
-    /// The effective configuration.
     pub config: Config,
-    /// The parsed command line.
     pub cli: Cli,
 }
 
-/// A command that failed.
 #[derive(Debug)]
 pub struct CommandError {
-    /// What to tell the user. `None` means "say nothing".
     pub message: Option<String>,
-    /// The exit code.
     pub code: i32,
 }
 
 impl CommandError {
-    /// A failure with a message and exit code 1.
     pub fn new(message: impl Into<String>) -> CommandError {
         CommandError {
             message: Some(message.into()),
@@ -38,7 +28,6 @@ impl CommandError {
         }
     }
 
-    /// A failure with no message and a custom exit code.
     pub fn silent(code: i32) -> CommandError {
         CommandError {
             message: None,
@@ -56,7 +45,6 @@ impl std::fmt::Display for CommandError {
     }
 }
 
-/// Run a command and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
     // `croncheck` runs from a crontab, so it must stay off standard output and
     // standard error.
@@ -70,9 +58,7 @@ pub fn run(cli: Cli) -> i32 {
         }
     };
 
-    // The configuration directory was named `grokproxy` before the rename. The
-    // old contents are copied over before anything reads them — and nothing is
-    // deleted, so the old directory is still there to look at.
+    // Copy the old config directory before reading config; leave the original in place.
     match crate::migrate::migrate(&paths) {
         Ok(migration) => {
             if migration.did_migrate() && !quiet {
@@ -96,9 +82,7 @@ pub fn run(cli: Cli) -> i32 {
         }
     }
 
-    // A first run gets a configuration file with the defaults written out, so
-    // there is something to read and edit. A file that already exists is left
-    // exactly as it is.
+    // Write defaults on first run, but leave an existing config untouched.
     match crate::config::ensure_config_file(paths.config_file()) {
         Ok(true) => {
             if !quiet {
@@ -132,7 +116,6 @@ pub fn run(cli: Cli) -> i32 {
         !quiet,
     );
 
-    // Make sure the configuration directory exists before anything writes to it.
     if let Err(err) = paths.ensure_dir() {
         eprintln!("error: {err}");
         return 1;
@@ -152,7 +135,6 @@ pub fn run(cli: Cli) -> i32 {
     }
 }
 
-/// Send the command to its handler.
 fn dispatch(context: &Context) -> Result<(), CommandError> {
     match &context.cli.command {
         Command::Login {

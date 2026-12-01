@@ -1,16 +1,7 @@
-//! What the last inference to each provider was answered with.
-//!
-//! The daemon keeps this in memory and serves it here, so that
-//! `eggpass usage` can report it. There is no file behind it: the state is
-//! gone when the daemon stops, which is the point — it is a fact about this
-//! run, not a history of what the user asked for.
-//!
-//! The route is unauthenticated, like `/health`. The local command that reads
-//! it holds no key material — the keys `eggpass` issues are stored as salted
-//! hashes, so nothing on this machine can present one — and the answer is an
-//! HTTP status code and nothing else. The authority guard still applies, so a
-//! rebound request from a web page is refused with `421`, and a cross-origin
-//! answer cannot be read without CORS headers.
+//! Process-local inference status for `eggpass usage`; it is discarded at shutdown.
+//! The route is unauthenticated because local commands cannot present client keys,
+//! which are stored only as salted hashes. The authority guard blocks DNS rebinding,
+//! and responses expose only status codes without CORS headers.
 
 use serde_json::json;
 

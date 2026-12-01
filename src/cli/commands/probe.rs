@@ -1,9 +1,7 @@
-//! `eggpass probe`.
+//! `eggpass probe` measures provider endpoints outside the proxy.
 //!
-//! The subcommand measures a provider endpoint outside the proxy. It exists
-//! because the proxy cannot answer the question: a path that no provider spec
-//! declares is refused with the proxy's own `404` before any upstream request
-//! is made, so probing through the daemon would only ever measure the daemon.
+//! The proxy rejects undeclared paths before contacting an upstream, so probing
+//! through it would measure the proxy's own 404.
 
 use std::path::Path;
 
@@ -13,7 +11,6 @@ use crate::daemon::{self, DaemonState};
 use crate::provider::{ProviderId, ProviderRuntime, media_probe};
 use crate::upstream::UpstreamClient;
 
-/// Run `eggpass probe`.
 pub fn probe(context: &Context, action: &ProbeAction) -> Result<(), CommandError> {
     match action {
         ProbeAction::Media {
@@ -33,7 +30,6 @@ pub fn probe(context: &Context, action: &ProbeAction) -> Result<(), CommandError
     }
 }
 
-/// Measure one provider's media candidate and print what it answered.
 fn media(
     context: &Context,
     provider: ProviderId,
@@ -70,8 +66,8 @@ fn media(
         None => None,
     };
 
-    // Two processes must not refresh one refresh token at the same moment, so
-    // a running daemon is named rather than silently ignored.
+    // Two processes must not refresh the same token concurrently; warn when the
+    // daemon shares these credentials.
     if matches!(
         daemon::state(
             &context.paths.pid_file(),
@@ -110,11 +106,8 @@ fn media(
     Ok(())
 }
 
-/// The configured upstream, for the provider that has one.
-///
-/// x.ai has two origins and a result means something different on each. Sign
-/// in with ChatGPT derives its origin from the OAuth resource, so there is no
-/// upstream mode to name; the report records the origin that answered.
+/// x.ai has separate origins; OpenAI's origin comes from its OAuth resource, so
+/// the report records the origin that answered for OpenAI.
 fn auth_mode(context: &Context, provider: ProviderId) -> Option<String> {
     match provider {
         ProviderId::Xai => Some(

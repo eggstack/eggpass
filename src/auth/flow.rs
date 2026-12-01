@@ -1,14 +1,5 @@
-//! The two ways of logging in.
-//!
-//! * [`login_loopback`] runs a browser-based authorization code flow on a
-//!   **random ephemeral** loopback port. The port is deliberately unrelated to
-//!   the API port, so logging in works while the daemon is running.
-//! * [`login_device`] uses the RFC 8628 device-code grant and needs no
-//!   browser on this machine at all. Only some providers have one.
-//!
-//! Both are written against a [`ProviderSpec`], so the differences between
-//! providers — the callback path, the client id, the scopes — live in the
-//! spec rather than in branches here.
+//! Browser-loopback and device-code login flows. The loopback port is random
+//! and independent of the daemon API port; provider differences live in specs.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -22,41 +13,25 @@ use super::store::StoredAuth;
 use crate::provider::ProviderSpec;
 use eggpass_auth::Credentials;
 
-/// Errors raised while running a login flow.
 #[derive(Debug)]
 pub enum FlowError {
-    /// The OAuth endpoints refused or failed.
     Auth(AuthError),
-    /// The user did not finish within the time limit.
     Timeout,
-    /// The callback carried a `state` we did not issue.
-    ///
-    /// Retained so the error type does not churn. A foreign callback no
-    /// longer produces this: the wait continues until a callback carries the
-    /// state we issued.
+    /// Retained for compatibility; foreign callbacks no longer produce it.
     #[allow(dead_code)]
     StateMismatch,
-    /// The callback carried an error from the provider.
     Provider {
         error: String,
         description: Option<String>,
     },
-    /// The callback did not carry an authorization code.
     NoCode,
-    /// The provider asked us to visit a host we do not trust.
-    ///
-    /// `host` is the host a WHATWG parse produced, when the string parsed.
-    /// The raw URL is never stored: a hostile device response must not be
-    /// written to the terminal.
-    UntrustedUrl { host: Option<String> },
-    /// The provider does not support the requested flow.
+    /// Only the parsed host is retained; a hostile device URL is never printed.
+    UntrustedUrl {
+        host: Option<String>,
+    },
     Unsupported(&'static str),
-    /// The provider does not publish a device-code endpoint.
-    ///
-    /// This is not a failure: the caller falls back to the browser flow, the
-    /// same way the official Grok CLI does.
+    /// Missing device-flow support falls back to browser login.
     DeviceUnavailable,
-    /// Something went wrong reading from or writing to the socket.
     Io(String),
 }
 
@@ -108,18 +83,14 @@ impl From<AuthError> for FlowError {
     }
 }
 
-/// The outcome of a successful login.
 #[derive(Debug)]
 pub struct LoginOutcome {
-    /// The credentials to store.
     pub auth: StoredAuth,
 }
 
-/// A successful result from either callback transport.
 pub enum Callback {
-    /// The full callback URL, from the local listener or pasted by the user.
     Url(String),
-    /// A code pasted by a provider with a fixed client ID.
+    /// Pasted codes require a provider with a fixed client ID.
     Code(String),
 }
 
@@ -132,12 +103,8 @@ impl std::fmt::Debug for Callback {
     }
 }
 
-/// Run the browser-based authorization code flow.
-///
-/// `existing` is the credential already on disk, if any. It decides whether
-/// this is a first registration — which is when the provider issues a client
-/// id and the registration-only parameters are sent — or a reauthorization
-/// that reuses the id it issued last time.
+/// Reuse the stored issued client ID on reauthorization; a first login may
+/// register a new one.
 pub fn login_loopback(
     spec: &ProviderSpec,
     client: &OAuthClient,
@@ -150,8 +117,7 @@ pub fn login_loopback(
         .map_err(|err| FlowError::Io(format!("could not read the loopback address: {err}")))?
         .port();
 
-    // The path has to match the provider's allow-list exactly; only the port
-    // may vary. The shared library owns PKCE, state, nonce, and provider params.
+    // Match the provider's callback allow-list exactly; only the port may vary.
     let redirect_uri = format!("http://127.0.0.1:{port}{}", spec.callback_path);
     let pending = client.begin_authorization(&redirect_uri, existing)?;
     let authorize_url = Url::parse(pending.authorization_url())
@@ -166,8 +132,7 @@ pub fn login_loopback(
         .ok_or(FlowError::Auth(AuthError::InvalidResponse))?;
     let url = pending.authorization_url().to_string();
 
-    // A pasted code is supported only for fixed-client-ID providers. A full
-    // callback URL retains registration metadata for OpenAI's issued client ID.
+    // Issued-client providers require the full callback URL, not a pasted code.
     let allow_pasted_code = !spec.issues_client_id;
     let pasted = watch_stdin_for_response();
 
@@ -185,8 +150,7 @@ pub fn login_loopback(
     }
     let _ = webbrowser::open(&url);
 
-    // Both transports use the same pending PKCE transaction. Validation is
-    // non-consuming, so a bad pasted URL leaves the listener and transaction
+    // Both transports share one PKCE transaction; failed validation leaves it
     // available for another callback or paste.
     let validate_callback_url =
         |callback_url: &str| client.validate_authorization_callback(&pending, callback_url);
@@ -206,7 +170,6 @@ pub fn login_loopback(
     Ok(finish(spec, client, credentials, existing))
 }
 
-/// Run the device-code flow.
 pub fn login_device(
     spec: &ProviderSpec,
     client: &OAuthClient,
@@ -218,14 +181,12 @@ pub fn login_device(
 
     let device = match client.request_device_code() {
         Ok(device) => device,
-        // xAI does not publish the device-code endpoint to every client. A
-        // 404 there means "use the browser instead", not "the login failed".
+        // xAI's device-endpoint 404 means fall back to browser login.
         Err(AuthError::Http { status: 404 }) => return Err(FlowError::DeviceUnavailable),
         Err(err) => return Err(err.into()),
     };
 
-    // The shared library validates these URLs before returning them. Retain the
-    // host-side check as a defense in depth before presenting/opening them.
+    // Recheck the library-validated URL before presenting or opening it.
     require_trusted_verification_url(device.verification_uri(), spec.trusted_device_hosts)?;
     if let Some(complete) = device.verification_uri_complete() {
         require_trusted_verification_url(complete, spec.trusted_device_hosts)?;
@@ -257,7 +218,6 @@ pub fn login_device(
     Ok(finish(spec, client, credentials, existing))
 }
 
-/// Turn a token set into stored credentials, fetching the account details.
 fn finish(
     spec: &ProviderSpec,
     client: &OAuthClient,
@@ -276,8 +236,7 @@ fn finish(
         }
     }
 
-    // The token response is authoritative. Keep an existing scope only when
-    // the provider did not return one during this transaction.
+    // Use the token response scope; retain the prior value only if omitted.
     let scope = credentials
         .scope()
         .map(str::to_string)
@@ -307,13 +266,12 @@ fn finish(
         plan_enabled: false,
     };
 
-    // ChatGPT plan usage is only granted when the scope says so.
+    // ChatGPT plan access requires its granted scope.
     auth.plan_enabled = auth.has_scope(crate::provider::openai::PLAN_SCOPE);
 
     LoginOutcome { auth }
 }
 
-/// Accept a loopback callback or a pasted response until the deadline passes.
 fn wait_for_callback<F>(
     listener: TcpListener,
     state: &str,
@@ -339,8 +297,7 @@ where
             return Err(FlowError::Timeout);
         }
 
-        // The input worker feeds this channel while the same loop continues to
-        // accept browser callbacks from the nonblocking listener.
+        // The loop accepts pasted input and browser callbacks concurrently.
         if let Some(pasted) = &pasted
             && let Ok(line) = pasted.try_recv()
         {
@@ -389,9 +346,7 @@ where
 
                 let params = parse_query(&query);
 
-                // A connection is this login's result only when it carries
-                // the state we issued. Anything else is a local process
-                // poking the listener: answer and keep waiting.
+                // Ignore callbacks without our state to prevent local cross-talk.
                 if params.get("state").map(String::as_str) != Some(state) {
                     respond(
                         &mut stream,
@@ -457,11 +412,7 @@ where
     }
 }
 
-/// Watch stdin for a pasted callback URL or fixed-client-ID authorization code.
-///
-/// Returns `None` when stdin is not a terminal. Reading a pipe would swallow
-/// whatever the caller piped in and could block a scripted login forever, so
-/// this watcher is only active for an interactive user.
+/// Read pasted callbacks only from a terminal; never consume piped input.
 fn watch_stdin_for_response() -> Option<mpsc::Receiver<String>> {
     use std::io::IsTerminal;
 
@@ -492,15 +443,11 @@ fn watch_stdin_for_response() -> Option<mpsc::Receiver<String>> {
     Some(receiver)
 }
 
-/// Whether a pasted line looks like a callback URL.
 fn looks_like_callback_url(candidate: &str) -> bool {
     candidate.contains("://")
 }
 
-/// Whether a pasted line could be an authorization code.
-///
-/// Authorization codes are opaque, so this only rules out the things that
-/// clearly are not one: an empty line, whitespace, or a fragment of prose.
+/// Authorization codes are opaque; reject only empty, whitespace, or prose.
 fn looks_like_authorization_code(candidate: &str) -> bool {
     !candidate.is_empty()
         && candidate.len() >= 8
@@ -509,7 +456,6 @@ fn looks_like_authorization_code(candidate: &str) -> bool {
         && candidate.chars().all(|c| c.is_ascii_graphic())
 }
 
-/// Read the request head from a connection.
 fn read_request(stream: &mut std::net::TcpStream) -> Result<String, FlowError> {
     stream
         .set_read_timeout(Some(Duration::from_secs(15)))
@@ -533,7 +479,6 @@ fn read_request(stream: &mut std::net::TcpStream) -> Result<String, FlowError> {
     Ok(String::from_utf8_lossy(&buffer).to_string())
 }
 
-/// Split a request target into its path and query string.
 fn split_target(target: &str) -> (String, String) {
     match target.split_once('?') {
         Some((path, query)) => (percent_decode(path), query.to_string()),
@@ -541,7 +486,6 @@ fn split_target(target: &str) -> (String, String) {
     }
 }
 
-/// Parse a query string into its parameters.
 fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
     let mut params = std::collections::HashMap::new();
     for pair in query.split('&') {
@@ -557,7 +501,6 @@ fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
     params
 }
 
-/// Decode percent escapes and `+` in a query component.
 pub fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -590,7 +533,6 @@ pub fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Write a small HTML response.
 fn respond(
     stream: &mut std::net::TcpStream,
     status: u16,
@@ -620,7 +562,6 @@ fn respond(
     Ok(())
 }
 
-/// The reason phrase for a status code.
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -630,24 +571,17 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-/// How a verification URL was judged.
 enum UrlTrust {
     Trusted,
-    /// `host` is set only when a WHATWG parse produced one. A raw refusal
-    /// does not parse, so it has none.
+    /// `host` is present only when WHATWG parsing produced one.
     Refused {
         host: Option<String>,
     },
 }
 
-/// Whether a URL points at a page we are willing to send the user to.
-///
-/// The host is the one a WHATWG parser produces, which is the host the
-/// browser will open. A raw backslash, ASCII whitespace, or a byte below
-/// `0x20` is refused before that parse: a trusted device URL does not contain
-/// them, and a backslash the parser would treat as a delimiter must not be
-/// able to aim the page elsewhere. The same refuse also rejects a backslash
-/// the parser would land on a trusted host — fail closed.
+/// Validate the WHATWG host the browser will open. Reject backslashes,
+/// whitespace, and control bytes first because browsers may treat backslashes
+/// as delimiters and redirect away from an apparently trusted host.
 pub fn is_trusted_verification_url(url: &str, trusted_hosts: &[&str]) -> bool {
     matches!(
         classify_verification_url(url, trusted_hosts),
@@ -655,10 +589,7 @@ pub fn is_trusted_verification_url(url: &str, trusted_hosts: &[&str]) -> bool {
     )
 }
 
-/// Refuse `url`, or `Ok(())` when it is a page we will open.
-///
-/// The refusal names the parsed host when there is one, and otherwise says
-/// the URL could not be parsed. It does not carry the raw string.
+/// Refusals retain only the parsed host, never the raw URL.
 fn require_trusted_verification_url(url: &str, trusted_hosts: &[&str]) -> Result<(), FlowError> {
     if is_trusted_verification_url(url, trusted_hosts) {
         return Ok(());
@@ -697,7 +628,6 @@ fn classify_verification_url(url: &str, trusted_hosts: &[&str]) -> UrlTrust {
     }
 }
 
-/// The host a browser will open, with one trailing dot removed.
 fn verification_host(parsed: &Url) -> Option<String> {
     let host = parsed.host_str()?;
     Some(host.strip_suffix('.').unwrap_or(host).to_string())
@@ -805,7 +735,6 @@ mod tests {
     fn an_authorization_code_is_recognised_by_its_shape() {
         assert!(looks_like_authorization_code("SplxlOBeZQQYbYS6WxSbIA"));
         assert!(looks_like_authorization_code("abc-123_DEF.456"));
-        // Too short, too long, or carrying whitespace are not codes.
         assert!(!looks_like_authorization_code(""));
         assert!(!looks_like_authorization_code("short"));
         assert!(!looks_like_authorization_code("two words here"));
@@ -814,9 +743,8 @@ mod tests {
 
     #[test]
     fn a_pasted_code_finishes_the_login_without_a_callback() {
-        // x.ai sometimes shows a code to copy instead of redirecting to the
-        // loopback. The official CLI waits for the code from "loopback +
-        // stdin"; this is the same thing.
+        // x.ai may offer a code instead of redirecting; accept it beside
+        // loopback callbacks, as the official CLI does.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (sender, receiver) = mpsc::channel();
         sender.send("SplxlOBeZQQYbYS6WxSbIA".to_string()).unwrap();
@@ -838,8 +766,6 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         sender.send("what was that again".to_string()).unwrap();
 
-        // The first line is not a code, so the wait continues. A real code
-        // after it still finishes the login.
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             let _ = sender.send("SplxlOBeZQQYbYS6WxSbIA".to_string());
@@ -865,7 +791,7 @@ mod tests {
         );
         let expected = callback_url.clone();
         let (sender, receiver) = mpsc::channel();
-        // OpenAI requires the callback URL; a code-only paste must not win.
+        // OpenAI's issued client ID requires the full callback URL.
         sender.send("SplxlOBeZQQYbYS6WxSbIA".to_string()).unwrap();
         sender.send(callback_url.clone()).unwrap();
 
@@ -1040,7 +966,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(50));
 
-        // The issued state is in the query, so an echo would show it.
+        // Never echo the callback query, which carries the issued state.
         let response = exchange_callback(port, &format!("/callback?extra={state}&error=nope"));
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
         assert!(!response.contains(state), "{response}");

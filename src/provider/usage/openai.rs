@@ -1,56 +1,21 @@
-//! The Sign in with ChatGPT (SIWC) usage fallback.
-//!
-//! The optional Codex app-server source is queried separately by
-//! [`super::codex_app_server`]. This collector describes only what Eggpass's
-//! own SIWC credential can report: the SIWC API does not expose quota windows,
-//! so the honest fallback is an unavailable result with the provider's
-//! documented signals and usage page.
-//!
-//! The SIWC documentation enumerates every endpoint it defines, and none of
-//! them returns quota. The only quota signals it publishes are error codes,
-//! and it says what to do with them:
-//!
-//! | Code | Status | Meaning |
-//! | --- | --- | --- |
-//! | `subscription_sharing_usage_limit_exceeded` | 429 | The shared allowance is exhausted |
-//! | `subscription_sharing_usage_unavailable` | 503 | The allowance could not be read |
-//! | `subscription_sharing_user_not_eligible` | 403 | This account has no shared allowance |
-//!
-//! > *"Do not assume the entire plan is empty or infer a reset time from this
-//! > code alone."* — SIWC documentation
-//!
-//! That instruction is the design rule for this half of the feature: the
-//! honest answer is that the number is unavailable, with the reasons and the
-//! codes the provider does publish.
+//! SIWC exposes no quota windows. Its documented error codes are signals, but
+//! they do not justify inferring total-plan exhaustion or a reset time.
 
 use crate::provider::usage::ProviderUsage;
 
-/// The page OpenAI points users at for their own usage.
 pub const USAGE_PAGE: &str = "https://chatgpt.com/settings/usage";
 
-/// Where the quota would have come from, had it been exposed.
-///
-/// The Sign in with ChatGPT grant carries no quota scope: the token says what
-/// the account may do, not how much of the allowance is left.
+/// SIWC grants no quota scope; its token does not expose remaining allowance.
 pub const SOURCE: &str = "not exposed by OAuth";
 
-/// The error codes Sign in with ChatGPT publishes about the shared allowance.
 pub const SIGNALS: &[&str] = &[
     "429 subscription_sharing_usage_limit_exceeded",
     "503 subscription_sharing_usage_unavailable",
     "403 subscription_sharing_user_not_eligible",
 ];
 
-/// What ChatGPT can say about the allowance.
-///
-/// Nothing, as a number. This is the answer, not a stub: it makes no network
-/// call, so it cannot break, and it cannot leak a token.
-///
-/// The wording says what is true — the *authentication mode* does not expose
-/// a quota API. It does not say "ChatGPT has no usage information": the user
-/// has usage information, OpenAI just does not publish a way to read it with
-/// this credential.
-/// The structured fallback when no Codex usage report is available.
+/// Return the SIWC fallback when this credential exposes no quota API.
+/// This performs no network request.
 pub fn unavailable() -> ProviderUsage {
     ProviderUsage::Unavailable {
         reason: "Sign in with ChatGPT does not expose a quota API".to_string(),

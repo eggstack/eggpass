@@ -1,20 +1,13 @@
 //! `eggpass key`.
 //!
-//! `eggpass` issues the keys its clients use. A key is minted by
-//! `eggpass key add`, shown exactly once, and stored as a salted hash; the
-//! key itself is never written down. `eggpass key list` shows the numbers
-//! and the visible part of each key, and `eggpass key revoke <number>` takes
-//! one away.
-//!
-//! A key takes effect as soon as it is issued: the server re-reads the store
-//! whenever it changes, so nothing has to be restarted.
+//! Keys are shown once; only salted hashes are stored.
+//! The server reloads the store on change, so key operations need no restart.
 
 use crate::cli::args::KeyAction;
 use crate::cli::{CommandError, Context};
 use crate::keys::KeyStore;
 use crate::timeutil;
 
-/// Add, list and revoke the keys clients use.
 pub fn key(context: &Context, action: KeyAction) -> Result<(), CommandError> {
     let store = KeyStore::open(context.paths.key_store_file())
         .map_err(|err| CommandError::new(err.to_string()))?;
@@ -26,7 +19,6 @@ pub fn key(context: &Context, action: KeyAction) -> Result<(), CommandError> {
     }
 }
 
-/// Mint a key and show it.
 fn add(store: &KeyStore, label: Option<String>) -> Result<(), CommandError> {
     let (id, plain) = store
         .add(label)
@@ -43,7 +35,6 @@ fn add(store: &KeyStore, label: Option<String>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Show the keys that exist.
 fn list(context: &Context, store: &KeyStore) -> Result<(), CommandError> {
     let entries = store.entries();
 
@@ -75,7 +66,6 @@ fn list(context: &Context, store: &KeyStore) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Take a key away.
 fn revoke(store: &KeyStore, id: Option<u32>, all: bool) -> Result<(), CommandError> {
     if all {
         let removed = store
@@ -105,7 +95,6 @@ fn revoke(store: &KeyStore, id: Option<u32>, all: bool) -> Result<(), CommandErr
     Ok(())
 }
 
-/// Say so when the last key has gone and the endpoint is closed.
 fn warn_if_open(store: &KeyStore) {
     if !store.is_empty() {
         return;

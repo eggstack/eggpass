@@ -1,6 +1,5 @@
 use std::fmt;
 
-/// Result type returned by the library.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Return only recognized protocol error codes; never reflect arbitrary provider text.

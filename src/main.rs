@@ -1,9 +1,5 @@
-//! `eggpass` — a lightweight, local, OpenAI-compatible proxy for Grok and
-//! ChatGPT.
-//!
-//! The binary is a single command-line tool: authenticate with a provider over
-//! OAuth, then serve an OpenAI-compatible API on loopback that any client can
-//! talk to.
+//! `eggpass` is a local OpenAI-compatible proxy for Grok and ChatGPT.
+//! It authenticates with a provider over OAuth, then serves clients on loopback.
 
 mod auth;
 mod cli;
@@ -47,11 +43,8 @@ fn main() {
     }
 }
 
-/// Restore the default `SIGPIPE` behaviour.
-///
-/// Rust ignores `SIGPIPE`, so writing to a closed pipe raises a panic instead
-/// of ending the process. Most command line tools end quietly instead, which
-/// is what `eggpass status | head -1` should do.
+/// Restore default `SIGPIPE` behavior. Rust otherwise panics on writes to a
+/// closed pipe; command-line tools such as `eggpass status | head -1` exit quietly.
 #[cfg(unix)]
 fn restore_default_sigpipe() {
     // SAFETY: setting a signal disposition to its default is safe at any time.

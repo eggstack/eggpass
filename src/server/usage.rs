@@ -22,10 +22,10 @@ const RETRY_DELAYS: [Duration; 3] = [
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(600);
 const CACHE_CONTROL: &str = "private, no-store";
 
-/// Usage collection callback, supplied by the daemon with shared token managers.
+/// Collect usage using the daemon's shared token manager.
 type Collector = dyn Fn(ProviderId) -> CollectedEntry + Send + Sync + 'static;
 
-/// Tunable only inside deterministic cache tests; production uses DEFAULT_POLICY.
+/// Policy overrides are used only by deterministic cache tests.
 #[derive(Debug, Clone, Copy)]
 struct CachePolicy {
     ttl: Duration,
@@ -62,7 +62,6 @@ struct RefreshState {
     retry_after_hint: u64,
 }
 
-/// What the route should return from the cache coordinator.
 enum CacheResponse {
     Complete { snapshot: Snapshot, stale: bool },
     Pending { retry_after: u64 },
@@ -109,8 +108,7 @@ impl UsageCache {
     fn get_at(&self, now: Instant) -> CacheResponse {
         let mut state = lock(&self.state);
         if let Some(response) = response_for_state(&state, now, self.policy) {
-            // A request arriving after another one started never waits on its
-            // handler thread; it gets 202 and the scheduled retry hint.
+            // Requests arriving during refresh get 202 instead of blocking a handler thread.
             return response;
         }
 

@@ -96,7 +96,6 @@ impl OAuthClient {
         Ok(self)
     }
 
-    /// Provider profile used by this client.
     pub fn provider(&self) -> &OAuthProviderConfig {
         &self.provider
     }

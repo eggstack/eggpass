@@ -1,5 +1,3 @@
-//! `eggpass run`, `stop`, `restart` and `croncheck`.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -8,7 +6,6 @@ use crate::daemon::{self, DaemonState, SpawnOutcome};
 use crate::provider::{ProviderId, ProviderRuntime};
 use crate::server::{ProviderHandle, Server, ServerContext};
 
-/// Start the server as a background daemon.
 pub fn run(context: &Context, foreground: bool) -> Result<(), CommandError> {
     require_key(context)?;
 
@@ -40,7 +37,6 @@ pub fn run(context: &Context, foreground: bool) -> Result<(), CommandError> {
     start_daemon(context, false)
 }
 
-/// Stop the running daemon.
 pub fn stop(context: &Context) -> Result<(), CommandError> {
     let pid_file = context.paths.pid_file();
     match daemon::state(&pid_file, &context.config.host, context.config.port) {
@@ -65,18 +61,15 @@ pub fn stop(context: &Context) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Stop the daemon, then start it again.
 pub fn restart(context: &Context) -> Result<(), CommandError> {
-    // Check before stopping: a missing key must not leave the endpoint down.
+    // Check for a key before stopping, so a failed restart does not leave the endpoint down.
     require_key(context)?;
     stop(context)?;
     run(context, false)
 }
 
-/// Start after EggPool revocation only when another client key remains.
-///
-/// The caller must stop the daemon before revoking its credentials. If that
-/// was the only key, leave the daemon stopped instead of failing before stop.
+/// The caller stops the daemon before revocation; leave it stopped if the revoked
+/// key was the last one.
 pub fn start_after_revoke(context: &Context) -> Result<(), CommandError> {
     if has_a_key(&context.config.api_key, &context.paths.key_store_file())? {
         run(context, false)
@@ -85,10 +78,8 @@ pub fn start_after_revoke(context: &Context) -> Result<(), CommandError> {
     }
 }
 
-/// Start the daemon only if it is not already running.
-///
-/// Nothing is printed: a crontab entry must not mail the user. Everything
-/// that happens goes into the log file.
+/// Keep croncheck silent so a crontab does not mail the user; write events
+/// to the log instead.
 pub fn croncheck(context: &Context) -> Result<(), CommandError> {
     require_key(context)?;
 
@@ -107,16 +98,12 @@ pub fn croncheck(context: &Context) -> Result<(), CommandError> {
     start_daemon(context, true)
 }
 
-/// Refuse to start without a client key.
-///
-/// A loopback socket is reachable from a web page, so "no key" is not a
-/// boundary. `run` and `croncheck` tell the user to issue one rather than
-/// serving an endpoint anything local can use.
+/// A loopback listener is reachable from web pages, so it is not a security boundary.
+/// Require a client key even when bound locally.
 fn require_key(context: &Context) -> Result<(), CommandError> {
     ensure_a_key_exists(&context.config.api_key, &context.paths.key_store_file())
 }
 
-/// The implementation behind [`require_key`], testable without a context.
 fn ensure_a_key_exists(api_key: &str, store: &std::path::Path) -> Result<(), CommandError> {
     if has_a_key(api_key, store)? {
         Ok(())
@@ -139,7 +126,6 @@ fn has_a_key(api_key: &str, store: &std::path::Path) -> Result<bool, CommandErro
     }
 }
 
-/// The error a user sees when the proxy has no client key.
 fn no_key() -> CommandError {
     CommandError::new(
         "refusing to run: no client key is configured; run `eggpass key add` first \
@@ -147,7 +133,6 @@ fn no_key() -> CommandError {
     )
 }
 
-/// Fork into the background and wait for the daemon to come up.
 fn start_daemon(context: &Context, quiet: bool) -> Result<(), CommandError> {
     check_port_allowed(context)?;
 
@@ -159,7 +144,6 @@ fn start_daemon(context: &Context, quiet: bool) -> Result<(), CommandError> {
     .map_err(|err| CommandError::new(err.to_string()))?
     {
         SpawnOutcome::Child => {
-            // We are the daemon.
             let result = serve(context);
             std::process::exit(match result {
                 Ok(()) => 0,
@@ -205,7 +189,6 @@ fn start_daemon(context: &Context, quiet: bool) -> Result<(), CommandError> {
     }
 }
 
-/// Run the server in this process.
 fn serve(context: &Context) -> Result<(), CommandError> {
     if context.config.eggpool.enabled && !crate::config::is_loopback_host(&context.config.host) {
         return Err(CommandError::new(
@@ -238,8 +221,6 @@ fn serve(context: &Context) -> Result<(), CommandError> {
         .as_ref()
         .map(crate::eggpool::TunnelRuntime::enrollment_store);
 
-    // Every enabled provider gets a handle. A provider we are not signed in
-    // to is still registered: it simply answers 401 when it is used.
     let mut providers: HashMap<ProviderId, ProviderHandle> = HashMap::new();
     for id in ProviderId::all() {
         if !context.config.providers.get(id).enabled {
@@ -264,9 +245,8 @@ fn serve(context: &Context) -> Result<(), CommandError> {
         .default_provider
         .unwrap_or(ProviderId::Xai);
 
-    // The keys `eggpass` issued. The server reads them afresh whenever the
-    // file changes, so `eggpass key add` and `eggpass key revoke` take
-    // effect without a restart.
+    // The server reloads issued keys when the store changes, so add and revoke
+    // take effect without a restart.
     let keys = Arc::new(
         crate::keys::KeyStore::open(context.paths.key_store_file())
             .map_err(|err| CommandError::new(err.to_string()))?,
@@ -321,8 +301,7 @@ fn serve(context: &Context) -> Result<(), CommandError> {
         routing: context.config.routing.clone(),
         upstream_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_upstream_requests: crate::server::DEFAULT_MAX_UPSTREAM_REQUESTS,
-        // The status of the last inference to each provider, kept in memory
-        // for `eggpass usage` to report.
+        // Keep each provider's last inference status in memory for `eggpass usage`.
         inferences: Arc::new(crate::inference::InferenceState::new()),
         usage_cache,
     });
@@ -351,7 +330,6 @@ fn serve(context: &Context) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Refuse to run on a privileged port unless the user asked for it.
 fn check_port_allowed(context: &Context) -> Result<(), CommandError> {
     if context.config.port < 1024 && !context.config.allow_privileged_port {
         return Err(CommandError::new(format!(

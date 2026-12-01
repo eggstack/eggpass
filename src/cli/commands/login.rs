@@ -1,5 +1,3 @@
-//! `eggpass login` and `eggpass logout`.
-
 use crate::auth::client::AuthError;
 use crate::auth::flow::{self, FlowError, LoginOutcome};
 use crate::auth::store;
@@ -9,12 +7,8 @@ use crate::cli::{CommandError, Context};
 use crate::provider::{ProviderId, ProviderRuntime};
 use crate::timeutil;
 
-/// Authenticate with a provider over OAuth.
-///
-/// Signing in to a provider that is already signed in **replaces** the stored
-/// credential: there is no "already logged in" refusal, and no `--force`
-/// flag. The write is atomic, so an interrupted re-login leaves the previous
-/// credential intact.
+/// Signing in again atomically replaces the stored credential, so an interrupted
+/// re-login leaves the previous credential intact.
 pub fn login(
     context: &Context,
     device: bool,
@@ -25,7 +19,6 @@ pub fn login(
         Some(provider) => provider,
         None => match choose_provider(context, "Select a provider to sign in with:")? {
             Some(provider) => provider,
-            // Cancelling changes nothing.
             None => return Ok(()),
         },
     };
@@ -40,11 +33,8 @@ pub fn login(
         });
     }
 
-    // The device-code flow is the default wherever the provider has one.
-    // It is what the official Grok CLI prefers and what OpenCode registers
-    // for xAI, and it works from any device — no browser on this machine,
-    // and no loopback port. The browser flow stays available, and is used
-    // automatically if the device endpoint is not published.
+    // Prefer device-code flow when supported, since it works without a local browser
+    // or loopback port; fall back when the device endpoint is unavailable.
     let flow = if oauth {
         Flow::Browser
     } else if device || provider_supports_device(context, provider) {
@@ -55,8 +45,7 @@ pub fn login(
 
     let runtime = ProviderRuntime::new(provider, &context.config, &context.paths);
 
-    // The host id identifies this installation. It is created on the first
-    // sign-in and reused afterwards, so the same registration is kept.
+    // Reuse the installation host id on later sign-ins to retain its registration.
     ensure_host_id(context, provider)?;
 
     let existing = store::load(&context.paths.credential_file(provider.as_str()))
@@ -86,20 +75,14 @@ pub fn login(
     Ok(())
 }
 
-/// Which OAuth flow to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
-    /// The device-code grant: the user visits a URL and enters a code.
     Device,
-    /// The browser loopback flow: the browser is redirected back to us.
     Browser,
 }
 
-/// Run the login flow, retrying once with the fallback `referrer` and scopes.
-///
-/// xAI tracks the `referrer` parameter and may one day refuse an unknown
-/// value; `grok-build` is the value the official CLI sends, so it is the
-/// safest fallback.
+/// xAI may reject unknown referrers; use the official CLI's `grok-build` value
+/// as the fallback.
 fn login_with_fallback(
     runtime: &ProviderRuntime,
     flow: Flow,
@@ -107,8 +90,7 @@ fn login_with_fallback(
 ) -> Result<LoginOutcome, CommandError> {
     match attempt(runtime, flow, existing) {
         Ok(outcome) => Ok(outcome),
-        // The device endpoint is not published to every client. The official
-        // Grok CLI falls back to the browser in exactly the same way.
+        // The device endpoint is not published for every client, so fall back to browser flow.
         Err(FlowError::DeviceUnavailable) if flow == Flow::Device => {
             eprintln!("The device-code flow is unavailable; falling back to the browser login.");
             attempt(runtime, Flow::Browser, existing)
@@ -131,7 +113,6 @@ fn login_with_fallback(
     }
 }
 
-/// Run one attempt of the chosen flow.
 fn attempt(
     runtime: &ProviderRuntime,
     flow: Flow,
@@ -140,7 +121,6 @@ fn attempt(
     attempt_with(&runtime.spec, &runtime.client, flow, existing)
 }
 
-/// Run one attempt with an explicit spec and client.
 fn attempt_with(
     spec: &crate::provider::ProviderSpec,
     client: &crate::auth::OAuthClient,
@@ -153,11 +133,8 @@ fn attempt_with(
     }
 }
 
-/// Whether a failure is worth retrying with the fallback settings.
-///
-/// Only errors that blame the client settings qualify. A refused login, an
-/// expired device code or a pending approval must not be retried: the user
-/// has to act, and a second attempt would only confuse them.
+/// Retry only client-setting errors; refused logins, expired codes, and pending
+/// approvals require user action.
 fn is_retryable(err: &FlowError) -> bool {
     match err {
         FlowError::Auth(AuthError::OAuth { error, .. }) => matches!(
@@ -168,12 +145,10 @@ fn is_retryable(err: &FlowError) -> bool {
     }
 }
 
-/// Whether the provider can complete a device-code grant.
 fn provider_supports_device(context: &Context, provider: ProviderId) -> bool {
     crate::provider::spec_for(provider, &context.config).supports_device_flow
 }
 
-/// Make sure the ChatGPT host id exists, and write it to the config.
 fn ensure_host_id(context: &Context, provider: ProviderId) -> Result<(), CommandError> {
     if provider != ProviderId::OpenAi {
         return Ok(());
@@ -189,7 +164,6 @@ fn ensure_host_id(context: &Context, provider: ProviderId) -> Result<(), Command
     Ok(())
 }
 
-/// Ask the user which provider to use.
 fn choose_provider(context: &Context, label: &str) -> Result<Option<ProviderId>, CommandError> {
     let choices: Vec<Choice> = ProviderId::all()
         .into_iter()
@@ -209,7 +183,6 @@ fn choose_provider(context: &Context, label: &str) -> Result<Option<ProviderId>,
     Ok(chosen.and_then(|id| ProviderId::parse(&id)))
 }
 
-/// Describe how long the access token is good for.
 pub fn describe_expiry(auth: &store::StoredAuth) -> String {
     let expires_at = auth.effective_expires_at();
     let remaining = expires_at - timeutil::now_unix();
@@ -219,9 +192,7 @@ pub fn describe_expiry(auth: &store::StoredAuth) -> String {
     format!("is valid for {}", timeutil::humanize_duration(remaining))
 }
 
-/// Revoke and remove a provider's stored credentials.
 pub fn logout(context: &Context, provider: Option<ProviderId>) -> Result<(), CommandError> {
-    // Only the providers we are actually signed in to are offered.
     let signed_in: Vec<ProviderId> = ProviderId::all()
         .into_iter()
         .filter(|id| is_signed_in(context, *id))
@@ -246,7 +217,6 @@ pub fn logout(context: &Context, provider: Option<ProviderId>) -> Result<(), Com
                     Some(provider) => provider,
                     None => return Ok(()),
                 },
-                // Cancelling changes nothing.
                 None => return Ok(()),
             }
         }
@@ -261,8 +231,7 @@ pub fn logout(context: &Context, provider: Option<ProviderId>) -> Result<(), Com
         return Ok(());
     };
 
-    // Revoke at the provider before deleting the local copy. Revocation is
-    // best-effort: a token that could not be revoked simply lapses.
+    // Remote revocation is best-effort; always remove local credentials.
     let revoked = revoke(context, provider, &stored);
 
     let removed = store::remove(&path)
@@ -294,7 +263,6 @@ pub fn logout(context: &Context, provider: Option<ProviderId>) -> Result<(), Com
     Ok(())
 }
 
-/// Whether a provider has a stored credential.
 pub fn is_signed_in(context: &Context, provider: ProviderId) -> bool {
     store::load(&context.paths.credential_file(provider.as_str()))
         .ok()
@@ -302,17 +270,12 @@ pub fn is_signed_in(context: &Context, provider: ProviderId) -> bool {
         .is_some()
 }
 
-/// Try to revoke a token at the provider.
-///
-/// Returns whether the revocation was confirmed.
 fn revoke(context: &Context, provider: ProviderId, stored: &store::StoredAuth) -> bool {
     let spec = crate::provider::spec_for(provider, &context.config);
     let Some(endpoint) = spec.revocation_endpoint() else {
         return false;
     };
     let Some(token) = stored.refresh_token.as_deref() else {
-        // There is nothing to revoke but the access token, which the provider
-        // will expire on its own.
         return false;
     };
 

@@ -1,38 +1,17 @@
-//! The ChatGPT provider, reached through Sign in with ChatGPT for Open Source.
-//!
-//! Three things make this provider different from x.ai, and all three are
-//! enforced by the spec rather than by special cases scattered through the
-//! code:
-//!
-//! * **The client id is issued.** The first sign-in presents
-//!   `dynamic_agent_client`; OpenAI answers the callback with the real client
-//!   id, which has to be stored and reused on every later sign-in.
-//! * **Streaming is mandatory.** Every request must carry `stream: true` and
-//!   `store: false`, and a list of fields is rejected outright.
-//! * **The catalogue has its own shape.** The model list arrives as
-//!   `{"models": [{"slug": ...}]}` rather than the usual `data` array.
-//!
-//! The inference endpoint is the **public** `https://api.openai.com/v1`, not
-//! ChatGPT's internal backend.
+//! ChatGPT issues a client ID, requires `stream: true` and `store: false`, and
+//! returns models as a `models` array with `slug` identifiers. Inference uses
+//! the public `https://api.openai.com/v1` endpoint.
 
 use super::{CatalogueKind, NativePaths, ProviderId, ProviderSpec, RequestPolicy};
 
-/// The registration entrypoint.
-///
-/// This is not the client id to store: it is what the first authorization
-/// request presents, and OpenAI answers with the issued client id.
+/// OpenAI returns a different client ID during first registration.
 pub const ENTRY_CLIENT_ID: &str = "dynamic_agent_client";
 
-/// The OpenAI OAuth issuer.
 pub const ISSUER: &str = "https://auth.openai.com";
 
-/// The resource the token is minted for.
 pub const RESOURCE: &str = "https://api.openai.com/v1";
 
-/// The scope set Sign in with ChatGPT asks for.
-///
-/// `offline_access` gives us a refresh token, `resource.invoke` and
-/// `chatgpt.tokens.use.direct` are what grant the use of the ChatGPT plan.
+/// Scopes for refresh tokens and ChatGPT plan access.
 pub const SCOPES: &[&str] = &[
     "openid",
     "profile",
@@ -45,13 +24,8 @@ pub const SCOPES: &[&str] = &[
 /// The scope whose presence means ChatGPT plan usage is enabled.
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 
-/// The fields the Sign in with ChatGPT route rejects outright.
-///
-/// Passing one of these through fails the request, so they are removed from
-/// the body instead.
-///
-/// `max_output_tokens` is **not** in this list: the route accepts it, and a
-/// client that sets a token limit means it.
+/// Fields the SIWC route rejects. `max_output_tokens` is accepted and stays
+/// in the request body.
 pub const REJECTED_FIELDS: &[&str] = &[
     "background",
     "conversation",
@@ -69,59 +43,39 @@ pub const REJECTED_FIELDS: &[&str] = &[
     "user",
 ];
 
-/// The upstream model fields that are carried into the public catalogue.
-///
-/// The upstream's catalogue says a great deal about each model — which
-/// thinking levels it offers, how large its context is, whether it takes
-/// images — and a client that reads the catalogue is how it learns what a
-/// model can do. Throwing that away leaves a client with nothing but a name,
-/// which is how a thinking level ends up not being offered at all.
-///
-/// The list is an allowlist on purpose. The upstream also carries the model's
-/// own instructions in `base_instructions` and `model_messages` — tens of
-/// kilobytes of internal prompt text that has no business in a catalogue a
-/// client can read.
+/// Catalogue fields safe to expose. The upstream's internal instructions are
+/// excluded because they contain private prompt text.
 pub const CATALOGUE_FIELDS: &[&str] = &[
-    // Identity.
     "display_name",
     "description",
-    // Thinking.
     "supported_reasoning_levels",
     "default_reasoning_level",
     "supports_reasoning_effort_updates",
     "supports_reasoning_summaries",
     "supports_reasoning_summary_parameter",
     "multi_agent_reasoning_effort",
-    // Limits.
     "context_window",
     "max_context_window",
     "truncation_policy",
-    // Verbosity.
     "default_verbosity",
     "support_verbosity",
-    // Shape.
     "input_modalities",
     "tool_mode",
     "shell_type",
     "experimental_supported_tools",
-    // Availability.
     "supported_in_api",
     "priority",
     "service_tiers",
     "additional_speed_tiers",
 ];
 
-/// Generate the stable identifier for this host.
-///
-/// Sign in with ChatGPT wants a host identifier that is stable for the life of
-/// the installation and distinct from any user-identifying value. A UUIDv4 in
-/// a `urn:uuid:` URI is the supported alternative to a JWK thumbprint.
+/// Generate a stable, non-user-identifying installation ID for SIWC. UUIDv4
+/// is supported as an alternative to a JWK thumbprint.
 pub fn generate_host_id() -> String {
     use rand::Rng;
 
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
-    // Version 4, variant 1.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
 
@@ -136,11 +90,7 @@ pub fn generate_host_id() -> String {
     )
 }
 
-/// The origin of the API a resource names.
-///
-/// The inference path always carries the `/v1` prefix, so the base URL has to
-/// be the origin. A base URL that ended in `/v1` would send every request to
-/// `/v1/v1/responses`.
+/// Strip `/v1` from the base URL because inference paths already include it.
 pub fn api_origin(resource: &str) -> String {
     let trimmed = resource.trim_end_matches('/');
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
@@ -153,16 +103,13 @@ pub fn spec(config: &crate::config::Config) -> ProviderSpec {
 
     let mut extra_authorize_params = vec![("resource".to_string(), resource.clone())];
 
-    // The host id identifies this installation. It is required on every
-    // authorization request, and it is the same for every sign-in on this
-    // machine.
+    // The stable host ID is required on every authorization request.
     if let Some(host_id) = &oauth.ext_agent_host_id {
         extra_authorize_params.push(("ext_agent_host_id".to_string(), host_id.clone()));
     }
 
-    // The agent name belongs to the registration request only: once the
-    // client has been registered, the issued client id is reused and the hint
-    // is left out.
+    // Send the agent hint only during registration, not when reusing the
+    // issued client ID.
     let registration_params = vec![("agent_name_hint".to_string(), oauth.agent_name_hint.clone())];
 
     ProviderSpec {
@@ -195,13 +142,8 @@ pub fn spec(config: &crate::config::Config) -> ProviderSpec {
         trusted_device_hosts: &[],
         catalogue: CatalogueKind::SlugArray,
         native_paths: NativePaths::ResponsesOnly,
-        // Candidate: `POST /v1/images/generations` on `https://api.openai.com`
-        // with `gpt-image-2.5-sunburst`, probed on 2026-11-28 and left
-        // disabled: the ChatGPT subscription token was refused with `401`
-        // `rejected_by_hardened_oauth_boundary` / `hardened_oauth_rule_missing`,
-        // which answers a question about credential custody, not about the
-        // path. The endpoint was never exercised, so support is unmeasured.
-        // Re-probe with a credential the Platform API accepts before enabling.
+        // The subscription token hit the hardened OAuth boundary with 401, so
+        // endpoint support is unmeasured. Re-probe with an accepted credential.
         media_paths: &[],
     }
 }
@@ -212,8 +154,6 @@ mod tests {
 
     #[test]
     fn the_api_origin_has_no_version_prefix() {
-        // The request path carries the `/v1` prefix itself, so the base URL
-        // must not carry it too.
         assert_eq!(
             api_origin("https://api.openai.com/v1"),
             "https://api.openai.com"
@@ -234,7 +174,6 @@ mod tests {
         let spec = spec(&config);
         assert_eq!(spec.base_url, "https://api.openai.com");
 
-        // The path carries the prefix, so the two together name one version.
         let target = crate::upstream::build_path("/v1/responses", "");
         assert_eq!(
             format!("{}{target}", spec.base_url),

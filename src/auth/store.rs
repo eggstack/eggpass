@@ -1,12 +1,5 @@
-//! The credential store.
-//!
-//! Credentials live in `~/.config/eggpass/auth.json`, inside a directory with
-//! mode `0700`, in a file with mode `0600`, written atomically so that a
-//! crash mid-write can never leave a half-written token behind.
-//!
-//! If our file is missing we also look at `~/.grok/auth.json`, the file the
-//! official Grok Build CLI writes, so a user who has already run `grok login`
-//! does not have to log in again.
+//! Store credentials with mode 0700 directories, mode 0600 files, and atomic
+//! writes. When our file is missing, import the official Grok CLI file.
 
 use std::path::{Path, PathBuf};
 
@@ -16,16 +9,16 @@ use serde_json::Value;
 use crate::paths::restrict_permissions;
 use crate::timeutil;
 
-/// Errors raised while reading or writing credentials.
 #[derive(Debug)]
 pub enum StoreError {
-    /// The file could not be read or written.
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// The file exists but does not hold credentials we understand.
-    Invalid { path: PathBuf, message: String },
+    Invalid {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -41,48 +34,32 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// The credentials we keep on disk.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredAuth {
-    /// The bearer token used against the API.
     pub access_token: String,
-    /// The token used to obtain a new access token.
     #[serde(default)]
     pub refresh_token: Option<String>,
-    /// The OpenID Connect identity token.
     #[serde(default)]
     pub id_token: Option<String>,
-    /// The token type, normally `Bearer`.
     #[serde(default = "default_token_type")]
     pub token_type: String,
-    /// The scopes the token was granted, space separated.
     #[serde(default)]
     pub scope: Option<String>,
-    /// The client id the token belongs to.
     #[serde(default)]
     pub client_id: String,
-    /// The issuer that issued the token.
     #[serde(default)]
     pub issuer: String,
-    /// The absolute expiry, in seconds since the unix epoch.
     #[serde(default)]
     pub expires_at: Option<i64>,
-    /// When the token was obtained, in seconds since the unix epoch.
     #[serde(default)]
     pub obtained_at: i64,
-    /// The provider's identifier for the account.
     #[serde(default)]
     pub user_id: Option<String>,
-    /// The account's email address.
     #[serde(default)]
     pub email: Option<String>,
-    /// The stable identifier for this installation.
-    ///
-    /// Only Sign in with ChatGPT uses it, and it has to survive a re-login
-    /// so that the same registration is reused.
+    /// SIWC reuses this ID across logins to keep the same registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext_agent_host_id: Option<String>,
-    /// Whether the token may spend the user's ChatGPT plan.
     #[serde(default)]
     pub plan_enabled: bool,
 }
@@ -118,20 +95,15 @@ fn default_token_type() -> String {
 }
 
 impl StoredAuth {
-    /// The moment the access token stops being usable, in unix seconds.
-    ///
-    /// Falls back to a conservative 30-day lifetime — the same fallback the
-    /// official Grok CLI uses — when the server did not tell us.
+    /// Use the Grok CLI's conservative 30-day lifetime when expiry is absent.
     pub fn effective_expires_at(&self) -> i64 {
         self.expires_at.unwrap_or(self.obtained_at + 30 * 86_400)
     }
 
-    /// Whether the token is still usable, allowing for the refresh skew.
     pub fn is_fresh(&self, now: i64, skew: i64) -> bool {
         now + skew < self.effective_expires_at()
     }
 
-    /// The scopes the token was granted.
     pub fn scopes(&self) -> Vec<String> {
         self.scope
             .as_deref()
@@ -139,12 +111,10 @@ impl StoredAuth {
             .unwrap_or_default()
     }
 
-    /// Whether a scope was granted.
     pub fn has_scope(&self, wanted: &str) -> bool {
         self.scopes().iter().any(|scope| scope == wanted)
     }
 
-    /// A short description of the account for `eggpass status`.
     pub fn account_label(&self) -> String {
         self.email
             .clone()
@@ -153,7 +123,6 @@ impl StoredAuth {
     }
 }
 
-/// Read the credentials, returning `None` when there are none.
 pub fn load(path: &Path) -> Result<Option<StoredAuth>, StoreError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -181,7 +150,7 @@ pub fn load(path: &Path) -> Result<Option<StoredAuth>, StoreError> {
     Ok(Some(auth))
 }
 
-/// Write the credentials atomically, with restrictive permissions.
+/// Write credentials atomically with restrictive permissions.
 pub fn save(path: &Path, auth: &StoredAuth) -> Result<(), StoreError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.exists() {
@@ -221,7 +190,6 @@ pub fn save(path: &Path, auth: &StoredAuth) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Delete the credentials. Returns `true` when a file was removed.
 pub fn remove(path: &Path) -> Result<bool, StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
@@ -233,10 +201,7 @@ pub fn remove(path: &Path) -> Result<bool, StoreError> {
     }
 }
 
-/// Read the official Grok Build CLI's credential file and convert it.
-///
-/// The official file is keyed by the sign-in origin:
-/// `{"https://accounts.x.ai/sign-in": {"key": "...", ...}}`.
+/// The official Grok CLI file is keyed by its sign-in origin.
 pub fn import_grok_cli(path: &Path) -> Result<Option<StoredAuth>, StoreError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -319,10 +284,8 @@ pub fn import_grok_cli(path: &Path) -> Result<Option<StoredAuth>, StoreError> {
     }))
 }
 
-/// Choose the entry of the official credential file to import.
-///
-/// Entries that carry a refresh token win, because without one the import
-/// would expire the first time the access token does.
+/// Prefer entries with refresh tokens, or the import expires with the access
+/// token.
 fn pick_grok_cli_entry(value: &Value) -> Option<&Value> {
     let Value::Object(map) = value else {
         return None;
@@ -354,7 +317,6 @@ fn pick_grok_cli_entry(value: &Value) -> Option<&Value> {
     fallback
 }
 
-/// Read the credentials, falling back to the official Grok CLI's file.
 pub fn load_or_import(
     path: &Path,
     grok_cli_path: Option<&Path>,
@@ -368,7 +330,7 @@ pub fn load_or_import(
     import_grok_cli(grok_cli_path)
 }
 
-/// Write bytes to a file that only the owner can read.
+/// Write bytes so only the owner can read the file.
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     use std::io::Write;
 

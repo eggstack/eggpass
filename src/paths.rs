@@ -1,47 +1,26 @@
 //! Filesystem locations used by `eggpass`.
-//!
-//! Resolution order for the configuration directory:
-//!
-//! 1. `$EGGPASS_HOME` when set — relocates *every* file (config, credentials,
-//!    usage key, pid, log). Useful for tests and for running a second instance.
-//! 2. `$XDG_CONFIG_HOME/eggpass` when set.
-//! 3. `~/.config/eggpass`.
-//!
-//! The `--config <path>` flag overrides only the configuration *file*; the
-//! credential, usage-key, pid and log files stay in the resolved directory.
+//! The configuration directory resolves to `$EGGPASS_HOME` (relocating all
+//! state), `$XDG_CONFIG_HOME/eggpass`, or `~/.config/eggpass`, in that order.
+//! `--config` overrides only the TOML file; other state stays in that directory.
 
 use std::path::{Path, PathBuf};
 
-/// Name of the user-editable configuration file.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
-/// Name of the daemon pid file.
 pub const PID_FILE_NAME: &str = "eggpass.pid";
-/// Name of the daemon log file.
 pub const LOG_FILE_NAME: &str = "eggpass.log";
-/// Name of the directory holding the per-provider credential files.
 pub const CREDENTIALS_DIR_NAME: &str = "credentials";
-/// Name of the file holding the keys `eggpass` issues to its clients.
 pub const KEY_STORE_FILE_NAME: &str = "keys.json";
-/// Name of the daemon-managed CLI-only usage credential file.
 pub const USAGE_KEY_FILE_NAME: &str = "usage.key";
-/// The legacy single-provider credential file, kept for the migration.
 pub const LEGACY_AUTH_FILE_NAME: &str = "auth.json";
-/// The name this project had before the rename.
 pub const LEGACY_DIR_NAME: &str = "grokproxy";
-/// The marker left behind in the legacy directory after a migration.
 pub const MIGRATION_MARKER_NAME: &str = "migrated-to-eggpass";
 
-/// Directory holding the official Grok Build CLI's credential file.
 pub const GROK_CLI_DIR: &str = ".grok";
-/// Name of the official Grok Build CLI's credential file.
 pub const GROK_CLI_AUTH_FILE_NAME: &str = "auth.json";
 
-/// Errors produced while resolving paths.
 #[derive(Debug)]
 pub enum PathError {
-    /// No home directory could be determined.
     NoHomeDirectory,
-    /// A path could not be created or accessed.
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -62,7 +41,6 @@ impl std::fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
-/// The set of files `eggpass` reads and writes.
 #[derive(Debug, Clone)]
 pub struct Paths {
     dir: PathBuf,
@@ -70,7 +48,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Resolve every path, honouring `--config` for the configuration file only.
+    /// `--config` overrides only the configuration file.
     pub fn resolve(config_override: Option<&Path>) -> Result<Self, PathError> {
         let eggpass_home = non_empty_env("EGGPASS_HOME");
         let xdg_config_home = non_empty_env("XDG_CONFIG_HOME");
@@ -87,70 +65,56 @@ impl Paths {
         )
     }
 
-    /// Build paths rooted at a specific directory.
-    ///
-    /// Used by the test suite, and by anyone who wants a second, isolated
-    /// installation.
+    /// Build paths for an isolated installation or test.
     pub fn in_directory(directory: impl Into<PathBuf>) -> Paths {
         let dir = directory.into();
         let config_file = dir.join(CONFIG_FILE_NAME);
         Paths { dir, config_file }
     }
 
-    /// The configuration directory.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// The configuration file (`config.toml`).
     pub fn config_file(&self) -> &Path {
         &self.config_file
     }
 
-    /// The directory holding the per-provider credential files.
     pub fn credentials_dir(&self) -> PathBuf {
         self.dir.join(CREDENTIALS_DIR_NAME)
     }
 
-    /// The credential file for one provider (`credentials/<provider>.json`).
     pub fn credential_file(&self, provider: &str) -> PathBuf {
         self.credentials_dir().join(format!("{provider}.json"))
     }
 
-    /// The file holding the keys `eggpass` issues to its clients.
     pub fn key_store_file(&self) -> PathBuf {
         self.dir.join(KEY_STORE_FILE_NAME)
     }
 
-    /// Owner-only state for EggPool enrollment and mTLS credentials.
     pub fn eggpool_secret_file(&self) -> PathBuf {
         self.dir.join("eggpool.json")
     }
 
-    /// The non-secret connection state written by the EggPool client.
     pub fn eggpool_status_file(&self) -> PathBuf {
         self.dir.join("eggpool.status.json")
     }
 
-    /// The daemon-managed usage-only credential (not moved by `--config`).
     pub fn usage_key_file(&self) -> PathBuf {
         self.dir.join(USAGE_KEY_FILE_NAME)
     }
 
-    /// The daemon pid file.
     pub fn pid_file(&self) -> PathBuf {
         self.dir.join(PID_FILE_NAME)
     }
 
-    /// The daemon log file.
     pub fn log_file(&self) -> PathBuf {
         self.dir.join(LOG_FILE_NAME)
     }
 
-    /// The official Grok Build CLI's credential file, used as an import source.
     pub fn grok_cli_auth_file(&self) -> Option<PathBuf> {
-        // A relocated installation is an isolated one: `EGGPASS_HOME` must
-        // not reach back into the user's home for another tool's credentials.
+        // A relocated installation must not import another tool's credentials
+        // from the user's home directory.
         let eggpass_home_is_set = non_empty_env("EGGPASS_HOME").is_some();
         let home = if eggpass_home_is_set {
             None
@@ -160,11 +124,8 @@ impl Paths {
         grok_cli_auth_file_for(eggpass_home_is_set, home)
     }
 
-    /// The directory this project used before the rename.
-    ///
-    /// Only consulted when it sits next to the resolved directory, so a
-    /// relocated installation (`$EGGPASS_HOME`) never drags in an unrelated
-    /// legacy directory.
+    /// The legacy directory is checked only beside the resolved directory, so
+    /// relocated installs never migrate an unrelated sibling.
     pub fn legacy_dir(&self) -> Option<PathBuf> {
         let legacy = self.dir.parent()?.join(LEGACY_DIR_NAME);
         if legacy.is_dir() { Some(legacy) } else { None }
@@ -212,7 +173,6 @@ pub fn restrict_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
-/// Resolve all paths from explicit environment values and an optional home directory.
 fn resolve_paths(
     config_override: Option<&Path>,
     eggpass_home: Option<&std::ffi::OsStr>,
@@ -244,7 +204,6 @@ fn grok_cli_auth_file_for(eggpass_home_is_set: bool, home: Option<PathBuf>) -> O
     home.map(|home| home.join(GROK_CLI_DIR).join(GROK_CLI_AUTH_FILE_NAME))
 }
 
-/// Read an environment variable, treating an empty value as unset.
 fn non_empty_env(key: &str) -> Option<std::ffi::OsString> {
     match std::env::var_os(key) {
         Some(value) if !value.is_empty() => Some(value),
@@ -361,7 +320,6 @@ mod tests {
         let paths = Paths::in_directory(dir.path().join("eggpass"));
         assert_eq!(paths.legacy_dir(), Some(legacy));
 
-        // A relocated installation has no sibling to migrate from.
         let elsewhere = Paths::in_directory("/tmp/eggpass-somewhere-else");
         assert_eq!(elsewhere.legacy_dir(), None);
     }

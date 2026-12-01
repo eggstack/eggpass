@@ -1,30 +1,9 @@
-//! `eggpass usage`.
+//! `eggpass usage` prefers the daemon's in-memory report and falls back to direct
+//! collection when the daemon is unavailable or uses an older API.
 //!
-//! The command first reads the running daemon's in-memory report using its
-//! private usage-only credential. When the daemon is unavailable or uses an
-//! older API, it falls back to direct provider collection.
-//!
-//! The output is `status`'s: a label column, aligned, greppable, no colour.
-//! It is meant to be piped and diffed.
-//!
-//! # What the numbers mean
-//!
-//! A quota number without a statement of which pool it belongs to is a lie
-//! waiting to happen, so the x.ai block carries a caption that depends on the
-//! configured upstream. On the default `api` upstream, `eggpass`'s inference
-//! is metered against the xAI API tier and does **not** draw from the
-//! consumer subscription the billing endpoint reports.
-//!
-//! A product row is not a second allowance. It is that product's share of the
-//! same pool the window above reports, on the provider's own reporting
-//! terms. That is why the rows are printed without bars and without a
-//! percentage left: a share of a pool has no remainder of its own.
-//!
-//! # What is never printed
-//!
-//! No token, no `Authorization` header, no raw upstream body. The billing
-//! body carries the account's email, its user id and its balances; it goes
-//! to the provider and stops there.
+//! The x.ai API caption distinguishes API-tier inference from the consumer
+//! subscription reported by its billing endpoint.
+//! Never print credentials or raw upstream billing bodies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
@@ -46,29 +25,18 @@ use crate::timeutil;
 use crate::usage_key::UsageKey;
 use serde::Deserialize;
 
-/// The width of the label column, so every value starts in the same place.
 const LABEL_WIDTH: usize = 12;
 
-/// The width of the product-name column under a window.
 const PRODUCT_WIDTH: usize = 16;
 
-/// The number of cells in the bar.
 const BAR_CELLS: usize = 20;
 
-/// The filled cell.
 const FILLED: char = '█';
 
-/// The empty cell.
 const EMPTY: char = '░';
 
-/// How far past a reset time a window counts as stale, in seconds.
 const STALE_AFTER: i64 = 3_600;
 
-/// Shows progress while provider usage requests are in flight.
-///
-/// The spinner is deliberately sent to an interactive stderr only, so piping
-/// either output format remains clean. Its worker erases only its own line
-/// before returning control to the report output.
 struct UsageSpinner {
     running: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
@@ -90,7 +58,7 @@ impl UsageSpinner {
             .spawn(move || {
                 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-                // Avoid flashing the spinner when a request finishes quickly.
+                // Avoid flashing the spinner for fast requests.
                 thread::sleep(Duration::from_millis(120));
 
                 let mut stderr = io::stderr().lock();
@@ -132,7 +100,6 @@ impl Drop for UsageSpinner {
     }
 }
 
-/// Show how much of the subscription allowance remains.
 pub fn usage(
     context: &Context,
     provider: Option<ProviderId>,
@@ -152,7 +119,7 @@ pub fn usage(
             ProviderEntry {
                 provider,
                 outcome,
-                // A source identifies which account supplied the snapshot; the caption names the quota pool.
+                // Distinguish the account source from the quota-pool caption.
                 source,
                 caption: caption_for(provider, &context.config),
                 last_inference: None,
@@ -178,7 +145,6 @@ pub fn usage(
     usage_exit_result(&entries)
 }
 
-/// Resolve the CLI's explicit provider choice against the enabled-provider policy.
 fn selected_provider_ids(
     requested: Option<ProviderId>,
     config: &crate::config::Config,
@@ -229,7 +195,6 @@ enum DaemonFetchError {
 
 const MAX_DAEMON_USAGE_BODY: u64 = 1024 * 1024;
 
-/// Try the daemon's report before collecting directly from providers.
 fn try_cached_usage(
     context: &Context,
     providers: &[ProviderId],
@@ -254,7 +219,6 @@ fn try_cached_usage(
     )
 }
 
-/// State machine kept injectable so all fallback branches can be tested locally.
 fn try_cached_usage_with<F, S>(
     initial_state: DaemonState,
     key_path: &std::path::Path,
@@ -270,8 +234,8 @@ where
         return Ok(None);
     };
     let Ok(secret) = UsageKey::read(key_path) else {
-        // A missing or unreadable runtime secret cannot authorize the daemon
-        // request. Preserve the direct collector as the safe compatibility path.
+        // A missing or unreadable usage secret cannot authorize the daemon request.
+        // Fall back to direct collection for compatibility.
         return Ok(None);
     };
 
@@ -329,7 +293,6 @@ fn fetch_daemon_usage(
     )
 }
 
-/// Fetch with injectable deadlines so the response timeout is testable locally.
 fn fetch_daemon_usage_with_timeouts(
     host: &str,
     port: u16,
@@ -343,7 +306,7 @@ fn fetch_daemon_usage_with_timeouts(
         .http_status_as_error(false)
         .proxy(None)
         .timeout_connect(Some(connect_timeout))
-        // The production total deadline includes the server's cold-cache wait.
+        // Include the server's cold-cache wait in the production deadline.
         .timeout_global(Some(total_timeout))
         .build();
     let agent = ureq::Agent::new_with_config(config);
@@ -448,11 +411,8 @@ fn write_stale_cache_notice(writer: &mut impl Write, stale: bool) -> io::Result<
     }
     Ok(())
 }
-/// Decide the command status after output has been rendered.
 fn usage_exit_result(entries: &[ProviderEntry]) -> Result<(), CommandError> {
-    // A provider that is not signed in still gets a block, so the output does
-    // not change shape — but a run in which nobody is signed in has nothing
-    // to report at all.
+    // Keep signed-out provider blocks for a stable shape, but fail if none are reportable.
     let signed_in = entries
         .iter()
         .filter(|entry| !matches!(entry.outcome, ProviderUsage::NotSignedIn))
@@ -464,8 +424,7 @@ fn usage_exit_result(entries: &[ProviderEntry]) -> Result<(), CommandError> {
         });
     }
 
-    // A partial failure is reported in the output, not in the exit code. Only
-    // a run in which every provider failed operationally is a failure.
+    // Partial failures stay in the report; exit nonzero only when all providers fail.
     if entries
         .iter()
         .all(|entry| matches!(entry.outcome, ProviderUsage::Failed { .. }))
@@ -476,10 +435,6 @@ fn usage_exit_result(entries: &[ProviderEntry]) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The note that says which pool a provider's numbers belong to.
-///
-/// Only x.ai has one: the billing endpoint reports the consumer
-/// subscription, and on the `api` upstream that is not what `eggpass` spends.
 fn caption_for(provider: ProviderId, config: &crate::config::Config) -> Option<String> {
     match provider {
         ProviderId::Xai => {
@@ -489,15 +444,12 @@ fn caption_for(provider: ProviderId, config: &crate::config::Config) -> Option<S
     }
 }
 
-/// Ask one enabled provider for its usage. Codex is optional and queried only
-/// for OpenAI, before Eggpass credentials are inspected.
 fn collect_one(context: &Context, provider: ProviderId) -> (ProviderUsage, Option<String>) {
     let codex = (provider == ProviderId::OpenAi)
         .then(crate::provider::usage::codex_app_server::collect_detailed);
     collect_one_with_codex_collection(context, provider, codex)
 }
 
-/// Compatibility wrapper used by the existing CLI collector tests.
 #[cfg(test)]
 fn collect_one_with_codex_result(
     context: &Context,
@@ -530,7 +482,6 @@ fn collect_one_with_codex_collection(
     (collected.entry.outcome, collected.entry.source)
 }
 
-/// Render the whole report.
 fn render(entries: &[ProviderEntry]) -> String {
     let mut out = String::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -542,7 +493,6 @@ fn render(entries: &[ProviderEntry]) -> String {
     out
 }
 
-/// Render one provider's block.
 fn render_block(out: &mut String, entry: &ProviderEntry) {
     match &entry.outcome {
         ProviderUsage::Reported { report } => render_reported(
@@ -574,8 +524,7 @@ fn render_block(out: &mut String, entry: &ProviderEntry) {
             out.push('\n');
             out.push_str(&field("Quota", &format!("unavailable — {reason}")));
             out.push('\n');
-            // The quota cannot be read, so the last inference is the only
-            // evidence there is about the account.
+            // When quota is unavailable, the last inference is the only account signal.
             render_inference(out, entry);
             if let Some(source) = source {
                 out.push_str(&field("Source", source));
@@ -600,18 +549,12 @@ fn render_block(out: &mut String, entry: &ProviderEntry) {
             out.push_str(&field("Quota", &format!("unavailable — {reason}")));
             out.push('\n');
             render_inference(out, entry);
-            // The caption belongs here too: the inference that succeeded may
-            // be metered against another pool, and this is the block that
-            // says so.
+            // Keep the caption with an inference that may use a different quota pool.
             render_caption(out, entry.caption.as_deref());
         }
     }
 }
 
-/// Render the caption, if there is one.
-///
-/// It is set in a fixed column rather than the label column: it is a note
-/// about the block, not a field of it.
 fn render_caption(out: &mut String, caption: Option<&str>) {
     let Some(caption) = caption else {
         return;
@@ -619,7 +562,6 @@ fn render_caption(out: &mut String, caption: Option<&str>) {
     out.push_str(&format!("  {caption}\n"));
 }
 
-/// Render the account/source note when the reported snapshot came from Codex.
 fn render_source(out: &mut String, source: Option<&str>) {
     let Some(source) = source else {
         return;
@@ -628,11 +570,6 @@ fn render_source(out: &mut String, source: Option<&str>) {
     out.push('\n');
 }
 
-/// Render the row that says what the last inference was answered with.
-///
-/// It is printed when the quota could not be read, and only then: a block
-/// that already carries a percentage has said everything about the account
-/// that it can.
 fn render_inference(out: &mut String, entry: &ProviderEntry) {
     let Some(status) = entry.last_inference else {
         return;
@@ -641,13 +578,6 @@ fn render_inference(out: &mut String, entry: &ProviderEntry) {
     out.push('\n');
 }
 
-/// Ask the running daemon what the last inference to each provider was
-/// answered with.
-///
-/// The daemon keeps it in memory and writes nothing, so there is nothing to
-/// read when it is not running: the row is then simply not printed. The
-/// request is best-effort — a daemon that cannot be reached must not break
-/// the report.
 fn last_inferences(context: &Context) -> BTreeMap<ProviderId, u16> {
     let state = daemon::state(
         &context.paths.pid_file(),
@@ -660,7 +590,6 @@ fn last_inferences(context: &Context) -> BTreeMap<ProviderId, u16> {
     fetch_last_inferences(daemon::probe_host(&host), port)
 }
 
-/// Ask a daemon what the last inference to each provider was answered with.
 fn fetch_last_inferences(host: &str, port: u16) -> BTreeMap<ProviderId, u16> {
     let url = format!("http://{host}:{port}/v1/last-inference");
     let config = ureq::Agent::config_builder()
@@ -681,7 +610,6 @@ fn fetch_last_inferences(host: &str, port: u16) -> BTreeMap<ProviderId, u16> {
     parse_last_inferences(&text)
 }
 
-/// Read the daemon's answer.
 fn parse_last_inferences(text: &str) -> BTreeMap<ProviderId, u16> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return BTreeMap::new();
@@ -700,7 +628,6 @@ fn parse_last_inferences(text: &str) -> BTreeMap<ProviderId, u16> {
         .collect()
 }
 
-/// Render a provider that reported usage.
 fn render_reported(
     out: &mut String,
     provider: ProviderId,
@@ -708,7 +635,6 @@ fn render_reported(
     caption: Option<&str>,
     source: Option<&str>,
 ) {
-    // The heading names the plan when the provider named one.
     match &report.plan {
         Some(plan) => {
             out.push_str(provider.display_name());
@@ -728,11 +654,8 @@ fn render_reported(
     let multiple_buckets = buckets.len() > 1;
 
     for window in &report.windows {
-        // Use the provider's window duration when it is known. This turns
-        // Codex's generic Primary/Secondary buckets into useful labels such as
-        // 5-hour and 7-day, while preserving named windows like Grok's Weekly
-        // when no duration is supplied. Keep bucket names when they are needed
-        // to distinguish multiple reported buckets.
+        // Use known durations to label generic Codex buckets, but preserve provider-named
+        // windows and keep bucket names when they distinguish multiple buckets.
         let label = match (
             window.duration_secs.filter(|duration| *duration > 0),
             multiple_buckets.then(|| bucket_id(&window.label)).flatten(),
@@ -744,13 +667,10 @@ fn render_reported(
             (None, _) => window.label.display(),
         };
 
-        // An explicit state is the provider's answer, and it replaces the
-        // percentage entirely.
         let reset_suffix = window
             .resets_at
             .map(|resets_at| {
-                // Use the offset in force at the reset instant, including
-                // when the reset crosses a daylight-saving change.
+                // Use the offset active at reset, including across daylight-saving changes.
                 let offset = timeutil::local_offset_seconds(resets_at).unwrap_or(0);
                 let timestamp = reset_text(resets_at, now, offset);
                 match reset_countdown(resets_at, now) {
@@ -760,8 +680,7 @@ fn render_reported(
             })
             .unwrap_or_default();
 
-        // Keep reset details beside the window they describe. The bar and
-        // percentage show allowance remaining.
+        // Keep reset details beside the window they describe.
         let value = if let Some(state) = &report.state {
             format!("{}{reset_suffix}", state.display())
         } else {
@@ -770,8 +689,7 @@ fn render_reported(
                     let left = left_percent(percent);
                     format!("{}  {}{}", bar(left), percent_text(left), reset_suffix)
                 }
-                // No bar at all: a bar with a question mark in it would be a
-                // number we do not have.
+                // Omit the bar when the quota value is unavailable.
                 None => format!("unavailable{reset_suffix}"),
             }
         };
@@ -779,17 +697,13 @@ fn render_reported(
         out.push('\n');
     }
 
-    // An explicit state is the provider's answer, and it replaces every
-    // percentage in the block: a breakdown of products with percentages
-    // beside it would say something the state has already answered.
+    // An explicit state replaces percentages for the whole block.
     if report.state.is_none() && !report.breakdown.is_empty() {
         out.push_str(&format!("  {}\n", breakdown_heading(report)));
         for product in &report.breakdown {
             match product.used_percent {
-                // The product percentages are shares of the same allowance
-                // the window above reports, not separate quotas. They are
-                // plain rows for that reason: a bar per product would suggest
-                // an allowance of its own.
+                // Product percentages share the window's allowance, so use plain rows rather
+                // than implying each product has a separate quota.
                 Some(percent) => {
                     out.push_str(&format!(
                         "    {:<width$}{}\n",
@@ -827,17 +741,13 @@ fn render_reported(
         }
     }
 
-    // The caption says which pool the number belongs to. It is not optional:
-    // on the `api` upstream the number is not what `eggpass` spends.
+    // Always show the caption for the x.ai API quota pool.
     render_caption(out, caption);
     render_source(out, source);
 }
 
-/// The heading above the product rows.
-///
-/// The rows are shares of the same allowance the window above reports, so the
-/// heading names that allowance. A report with no single window to name says
-/// "the same pool" rather than inventing one.
+/// Product rows share the window's allowance; the heading names that pool.
+/// Without a single window, the heading says `the same pool`.
 fn breakdown_heading(report: &UsageReport) -> String {
     let pool = match report.windows.as_slice() {
         [window] => match &window.label {
@@ -851,7 +761,6 @@ fn breakdown_heading(report: &UsageReport) -> String {
     format!("Usage breakdown (share of {pool})")
 }
 
-/// A labelled line.
 fn field(label: &str, value: &str) -> String {
     let separator = if label.chars().count() >= LABEL_WIDTH {
         " "
@@ -861,19 +770,11 @@ fn field(label: &str, value: &str) -> String {
     format!("  {label:<width$}{separator}{value}", width = LABEL_WIDTH)
 }
 
-/// A continuation line, under the label column.
 fn continuation(value: &str) -> String {
     format!("  {:<width$}{value}", "", width = LABEL_WIDTH)
 }
 
-/// The bar for the percentage of allowance left.
-///
-/// Twenty cells, fixed. A non-zero percentage never renders as an empty bar:
-/// at 1 % left, the bar must show at least one filled cell.
-///
-/// The bar is drawn from the percentage as it is *printed*, so the two agree.
-/// A percentage that rounds to zero gets an empty bar; one that rounds to
-/// something above zero gets at least one cell.
+/// Keep the bar consistent with the printed percentage; nonzero remainders get a cell.
 fn bar(percent: f64) -> String {
     let rounded = round_percent(percent);
     let mut filled = (rounded / 100.0 * BAR_CELLS as f64).round() as i64;
@@ -892,13 +793,10 @@ fn bar(percent: f64) -> String {
     out
 }
 
-/// The percentage rounded to the one decimal it is printed with.
 fn round_percent(percent: f64) -> f64 {
     (percent * 10.0).round() / 10.0
 }
 
-/// The percentage as it is printed: at most one decimal, and no trailing
-/// `.0`.
 fn percent_text(percent: f64) -> String {
     let rounded = round_percent(percent);
     if (rounded - rounded.round()).abs() < f64::EPSILON {
@@ -908,16 +806,11 @@ fn percent_text(percent: f64) -> String {
     }
 }
 
-/// Convert the provider's used percentage into the percentage left.
 fn left_percent(used_percent: f64) -> f64 {
     (100.0 - used_percent).clamp(0.0, 100.0)
 }
 
-/// A compact label for a quota-window duration.
-///
-/// Exact days and hours use the adjective form that fits beside the bar
-/// (`7-day`, `5-hour`). Unusual durations stay precise without a separate
-/// Duration row.
+/// Exact days and hours use compact labels like `7-day`; unusual durations stay precise.
 fn duration_label(duration_secs: i64) -> String {
     if duration_secs > 0 && duration_secs % 86_400 == 0 {
         format!("{}-day", duration_secs / 86_400)
@@ -943,7 +836,6 @@ fn duration_label(duration_secs: i64) -> String {
     }
 }
 
-/// Extract a Codex bucket name from its `bucket Primary/Secondary` label.
 fn bucket_id(label: &WindowLabel) -> Option<&str> {
     let WindowLabel::Other(label) = label else {
         return None;
@@ -954,14 +846,8 @@ fn bucket_id(label: &WindowLabel) -> Option<&str> {
         .filter(|bucket| !bucket.is_empty())
 }
 
-/// The reset time, in the local timezone, with its offset.
-///
-/// The offset is printed because `Nov 18, 09:00` alone is ambiguous: a user
-/// in `UTC+2` and a colleague in `UTC-5` read the same string and mean
-/// different moments.
-///
-/// The offset is a parameter so that the rendering can be checked against a
-/// fixed zone rather than against whatever the machine happens to be in.
+/// Include the UTC offset because a local reset time alone is ambiguous.
+/// Inject the timezone so tests do not depend on the host setting.
 fn reset_text(resets_at: i64, now: i64, offset: i64) -> String {
     let mut text = format!(
         "{} ({})",
@@ -969,8 +855,8 @@ fn reset_text(resets_at: i64, now: i64, offset: i64) -> String {
         timeutil::format_utc_offset(offset)
     );
 
-    // A window may roll between the read and the render, so a reset that is a
-    // few seconds in the past is normal. An hour is not.
+    // A reset a few seconds in the past can result from a rolling window; an hour
+    // past is not.
     if resets_at < now - STALE_AFTER {
         text.push_str(" (stale)");
     }
@@ -978,7 +864,6 @@ fn reset_text(resets_at: i64, now: i64, offset: i64) -> String {
     text
 }
 
-/// Time remaining until a future reset, at a glance precision.
 fn reset_countdown(resets_at: i64, now: i64) -> Option<String> {
     let seconds = resets_at.saturating_sub(now);
     if seconds <= 0 {
@@ -1008,7 +893,6 @@ fn reset_countdown(resets_at: i64, now: i64) -> Option<String> {
     })
 }
 
-/// An amount in cents, as dollars.
 fn money(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let total = cents.abs();
@@ -1022,7 +906,6 @@ mod tests {
         Credits, ProductUsage, QuotaState, QuotaWindow, UsageReport, WindowLabel,
     };
 
-    /// A provider that reported usage.
     fn reported(percent: Option<f64>) -> ProviderUsage {
         ProviderUsage::Reported {
             report: UsageReport {
@@ -1041,7 +924,6 @@ mod tests {
         }
     }
 
-    /// A provider that reported usage, with the report opened for editing.
     fn reported_report(percent: Option<f64>) -> UsageReport {
         match reported(percent) {
             ProviderUsage::Reported { report } => report,
@@ -1059,7 +941,6 @@ mod tests {
         }
     }
 
-    /// An entry with the status of the last inference.
     fn entry_with_inference(outcome: ProviderUsage, status: u16) -> ProviderEntry {
         ProviderEntry {
             provider: ProviderId::OpenAi,
@@ -1070,7 +951,6 @@ mod tests {
         }
     }
 
-    /// The ChatGPT answer: a provider with no quota API of its own.
     fn chatgpt_unavailable() -> ProviderUsage {
         ProviderUsage::Unavailable {
             reason: "Sign in with ChatGPT does not expose a quota API".to_string(),
@@ -1139,8 +1019,6 @@ mod tests {
 
     #[test]
     fn a_state_replaces_the_breakdown_too() {
-        // The state is the answer. A breakdown of products with percentages
-        // beside it would say something the state has already answered.
         let mut report = reported_report(Some(40.0));
         report.state = Some(QuotaState::NotEligible);
         report.breakdown = vec![ProductUsage {
@@ -1160,11 +1038,9 @@ mod tests {
         let now = timeutil::parse_rfc3339_to_unix("2026-11-14T12:00:00Z").unwrap();
         let resets_at = timeutil::parse_rfc3339_to_unix("2026-11-18T08:00:00Z").unwrap();
 
-        // One hour ahead of UTC: 08:00 UTC is 09:00 there.
         let text = reset_text(resets_at, now, 3_600);
         assert_eq!(text, "Nov 18, 09:00 (UTC+01:00)");
 
-        // And five hours behind it.
         let text = reset_text(resets_at, now, -5 * 3_600);
         assert_eq!(text, "Nov 18, 03:00 (UTC-05:00)");
     }
@@ -1193,14 +1069,11 @@ mod tests {
 
     #[test]
     fn a_tiny_remaining_percentage_does_not_contradict_its_bar() {
-        // When almost all the allowance is used, a remainder that rounds to
-        // zero reads `0%` and has an empty bar.
         let left = left_percent(99.96);
         assert_eq!(percent_text(left), "0%");
         assert_eq!(bar(left).chars().filter(|c| *c == FILLED).count(), 0);
         assert_eq!(bar(left).chars().count(), 20);
 
-        // A remainder that rounds above zero gets a cell.
         let left = left_percent(99.9);
         assert_eq!(percent_text(left), "0.1%");
         assert_eq!(bar(left).chars().filter(|c| *c == FILLED).count(), 1);
@@ -1260,8 +1133,6 @@ mod tests {
 
     #[test]
     fn the_json_report_carries_the_caption() {
-        // A machine-readable number without the caption is as misleading as
-        // one on the terminal without it.
         let mut reported_entry = entry(reported(Some(40.0)));
         reported_entry.caption = caption_for(ProviderId::Xai, &crate::config::Config::default());
         let entries = vec![reported_entry];
@@ -1278,8 +1149,6 @@ mod tests {
 
     #[test]
     fn the_chatgpt_block_says_what_the_last_inference_did() {
-        // The quota cannot be read for ChatGPT, so the inference is the only
-        // evidence there is about the account.
         let text = render(&[entry_with_inference(chatgpt_unavailable(), 200)]);
 
         assert!(text.contains("Quota       unavailable"), "{text}");
@@ -1299,15 +1168,12 @@ mod tests {
 
     #[test]
     fn a_block_with_no_inference_has_no_row() {
-        // The daemon has not served one, so there is nothing to say.
         let text = render(&[entry(chatgpt_unavailable())]);
         assert!(!text.contains("Inference"), "{text}");
     }
 
     #[test]
     fn a_block_with_a_percentage_does_not_repeat_the_inference() {
-        // The quota is known here, so the block says everything about the
-        // account that it can.
         let mut reported_entry = entry(reported(Some(40.0)));
         reported_entry.last_inference = Some(200);
         let text = render(&[reported_entry]);
@@ -1330,8 +1196,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Inference   succeeded"), "{text}");
-        // The caption keeps the two apart: the inference that succeeded is
-        // metered against another pool.
         assert!(
             text.contains("billed separately against the xAI API tier"),
             "{text}"
@@ -1355,7 +1219,6 @@ mod tests {
 
     #[test]
     fn the_daemons_answer_is_read_over_http() {
-        // A listener that answers the way the daemon does.
         use std::io::{BufRead, BufReader, Write};
 
         let body = r#"{"providers":{"openai":429}}"#;
@@ -1391,7 +1254,6 @@ mod tests {
 
     #[test]
     fn a_daemon_that_cannot_be_reached_is_not_an_error() {
-        // A port nothing is listening on.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the listener binds");
         let port = listener.local_addr().expect("the address").port();
         drop(listener);
@@ -1411,9 +1273,7 @@ mod tests {
         assert!(parse_last_inferences("").is_empty());
         assert!(parse_last_inferences("not json").is_empty());
         assert!(parse_last_inferences(r#"{"providers":{}}"#).is_empty());
-        // A provider we do not know is not one of ours.
         assert!(parse_last_inferences(r#"{"providers":{"nope":200}}"#).is_empty());
-        // And a status that is not a status is not one.
         assert!(parse_last_inferences(r#"{"providers":{"openai":"200"}}"#).is_empty());
     }
 
@@ -1460,7 +1320,6 @@ mod tests {
         assert!(!chat.contains(FILLED), "{chat:?}");
         assert!(!chat.contains("left"), "{chat:?}");
 
-        // The window keeps its bar; the product rows add none.
         assert_eq!(
             text.matches(FILLED).count(),
             bar(88.0).matches(FILLED).count(),
@@ -1516,9 +1375,7 @@ mod tests {
 
         let text = render(&[entry(ProviderUsage::Reported { report })]);
 
-        // Every labelled line puts its value in the same column: two spaces of
-        // indent, then the label padded to the label width. Reset details share
-        // the window line rather than getting their own label.
+        // Keep test output aligned with the same two-space label column used by the report.
         for label in ["Weekly", "Prepaid"] {
             let line = text
                 .lines()

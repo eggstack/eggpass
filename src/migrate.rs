@@ -1,62 +1,40 @@
-//! Moving the configuration directory to its new name.
-//!
-//! The project used to live in `~/.config/grokproxy`. It now lives in
-//! `~/.config/eggpass`, because the name is part of the environment contract:
-//! `EGGPASS_HOME`, the pid file and the log file all key off it.
-//!
-//! The migration is one-time, idempotent, and never overwrites an existing
-//! `~/.config/eggpass/`. It does **not** delete the old directory: a proxy
-//! should not throw away user data unprompted, so the old directory is left
-//! in place with a marker in it.
+//! Migration from `~/.config/grokproxy` to `~/.config/eggpass`.
+//! The new directory is never overwritten, and the old directory remains with
+//! a marker so user data is not deleted without consent.
 
 use std::path::PathBuf;
 
 use crate::paths::{CREDENTIALS_DIR_NAME, LEGACY_AUTH_FILE_NAME, MIGRATION_MARKER_NAME, Paths};
 
-/// What the migration did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Migration {
-    /// There was nothing to migrate.
     Nothing,
-    /// The configuration directory was moved.
-    Migrated {
-        /// The directory it came from.
-        from: PathBuf,
-        /// The files that were moved.
-        moved: Vec<String>,
-    },
+    Migrated { from: PathBuf, moved: Vec<String> },
 }
 
 impl Migration {
-    /// Whether anything was moved.
     pub fn did_migrate(&self) -> bool {
         matches!(self, Migration::Migrated { .. })
     }
 }
 
-/// Move the old configuration directory to the new one, if it is safe to do so.
-///
-/// The migration only runs when the new directory does not exist at all. If it
-/// does — even if it is empty — the user's current installation wins, and
-/// nothing is touched.
+/// Migrate only when the new directory does not exist, even if it is empty.
 pub fn migrate(paths: &Paths) -> Result<Migration, std::io::Error> {
     let Some(legacy) = paths.legacy_dir() else {
         return Ok(Migration::Nothing);
     };
 
-    // The new directory already exists: leave everything alone.
     if paths.dir().exists() {
         return Ok(Migration::Nothing);
     }
 
-    // The copies below land inside the new directory, so it has to exist first.
     std::fs::create_dir_all(paths.dir())?;
     crate::paths::restrict_permissions(paths.dir(), 0o700)?;
 
     let mut moved: Vec<String> = Vec::new();
 
-    // The configuration file. A `--config` override names a file the user
-    // chose, so the legacy one is left where it is rather than copied over it.
+    // A `--config` override belongs to the user; do not copy the legacy file
+    // over it.
     let legacy_config = legacy.join(crate::paths::CONFIG_FILE_NAME);
     let config_is_default = paths.config_file() == paths.dir().join(crate::paths::CONFIG_FILE_NAME);
     if config_is_default && legacy_config.is_file() {
@@ -65,8 +43,7 @@ pub fn migrate(paths: &Paths) -> Result<Migration, std::io::Error> {
         moved.push(crate::paths::CONFIG_FILE_NAME.to_string());
     }
 
-    // The credential file moves into the new per-provider layout. It stays
-    // where it is as well, because the old directory is not deleted.
+    // Keep the legacy directory and its credentials after copying them.
     let legacy_auth = legacy.join(LEGACY_AUTH_FILE_NAME);
     if legacy_auth.is_file() {
         let credentials = paths.credentials_dir();
@@ -80,7 +57,6 @@ pub fn migrate(paths: &Paths) -> Result<Migration, std::io::Error> {
         }
     }
 
-    // The pid and log files.
     for (old_name, new_name) in [
         ("grokproxy.pid", crate::paths::PID_FILE_NAME),
         ("grokproxy.log", crate::paths::LOG_FILE_NAME),
@@ -95,8 +71,7 @@ pub fn migrate(paths: &Paths) -> Result<Migration, std::io::Error> {
         }
     }
 
-    // Leave a marker so the user can see what happened, and so a later run
-    // does not try again.
+    // The marker records the migration and prevents a later retry.
     let marker = legacy.join(MIGRATION_MARKER_NAME);
     if !marker.exists() {
         let _ = std::fs::write(
@@ -143,7 +118,6 @@ mod tests {
         assert!(paths.credential_file("xai").is_file());
         assert!(paths.pid_file().is_file());
 
-        // The old directory is left alone, with a marker in it.
         assert!(legacy.is_dir());
         assert!(legacy.join(MIGRATION_MARKER_NAME).is_file());
         assert!(legacy.join("auth.json").is_file());
@@ -177,7 +151,6 @@ mod tests {
         let paths = Paths::in_directory(dir.path().join("eggpass"));
         assert!(migrate(&paths).unwrap().did_migrate());
 
-        // The second run finds the new directory and does nothing.
         assert_eq!(migrate(&paths).unwrap(), Migration::Nothing);
     }
 }

@@ -30,7 +30,6 @@ use crate::paths::{Paths, restrict_permissions};
 
 /// The reverse-proxied endpoint used only to receive the EggPool client cert.
 pub const ENROLLMENT_PATH: &str = "/v1/eggpool/enroll";
-/// The one-time ticket lifetime in seconds.
 pub const TICKET_TTL_SECONDS: i64 = 600;
 const MAX_TICKET_BYTES: usize = 2048;
 const MAX_CERT_PEM_BYTES: usize = 64 * 1024;
@@ -125,9 +124,8 @@ pub struct TicketSetup<'a> {
     pub live_port: u16,
 }
 
-/// Generate a ticket, persist its pending enrollment secret, and update the
-/// non-secret EggPool configuration. The caller restarts the daemon and prints
-/// the returned line only after those operations succeed.
+/// Persist pending enrollment and non-secret configuration before returning
+/// the ticket for display.
 pub fn create_ticket(
     paths: &Paths,
     config: &Config,
@@ -249,8 +247,8 @@ pub fn create_ticket(
     Ok(line)
 }
 
-/// Remove the EggPool API key, pending token, mTLS credentials, and config
-/// enablement. The caller stops a running daemon before this operation and may restart it afterward if another API key remains.
+/// Remove EggPool credentials and disable the integration. Stop the daemon
+/// first; restart it afterward only if another API key remains.
 pub fn revoke(paths: &Paths, config: &Config) -> Result<(), String> {
     let state = load_secrets(&paths.eggpool_secret_file())?;
     if let Some(state) = state {
@@ -301,7 +299,6 @@ pub fn status_summary(settings: &EggpoolSettings, paths: &Paths, daemon_running:
     format!("{state} (agent {}, {})", record.agent, record.control)
 }
 
-/// State shared by the HTTP server and the reverse-client supervisor.
 pub struct EnrollmentStore {
     path: PathBuf,
     ca_pem: Vec<u8>,
@@ -383,11 +380,8 @@ impl EnrollmentStore {
         state.client_cert_pem = Some(std::mem::take(&mut bundle.client_cert_pem));
         state.client_key_pem = Some(std::mem::take(&mut bundle.client_key_pem));
         write_secrets(&self.path, &state)?;
-        // The supervisor is deliberately not woken here. Switching from the
-        // bootstrap tunnel to the mTLS one tears that tunnel down, and this
-        // callback's response still has to travel back through it. The
-        // supervisor observes the new pair on its next status tick instead,
-        // after the response has been written.
+        // Do not wake the supervisor yet: switching tunnels would cut off this
+        // callback response before it is written.
         Ok(())
     }
 }
@@ -456,7 +450,6 @@ pub(crate) fn scrub_enrollment_request(request: &mut crate::server::Request) {
     }
 }
 
-/// A running Eggress client and its local mTLS enrollment endpoint state.
 pub struct TunnelRuntime {
     stop: Arc<AtomicBool>,
     changed: Arc<Notify>,
@@ -637,9 +630,8 @@ async fn supervise_client(
                     break;
                 }
                 _ = tick.tick() => {
-                    // Enrollment completion is observed here, never from the
-                    // callback handler: that response is travelling back
-                    // through the tunnel this branch replaces.
+                    // Observe completion here, after the callback response
+                    // has crossed the tunnel this branch replaces.
                     if !has_pair && enrollment_pair_present(&secret_path) {
                         client.shutdown();
                         break;
@@ -945,9 +937,8 @@ fn valid_dns_host(host: &str) -> bool {
         })
 }
 
-/// Whether the private state has moved on from a pending enrollment to a
-/// complete mTLS pair. The callback response is still in flight while the
-/// handler runs, so the supervisor polls for this rather than being woken.
+/// The supervisor polls for a complete mTLS pair because the callback response
+/// is still in flight and switching tunnels early would cut it off.
 fn enrollment_pair_present(path: &Path) -> bool {
     load_secrets(path)
         .ok()
