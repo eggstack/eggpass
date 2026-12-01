@@ -32,14 +32,27 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/eggstack/eggpass/rel
 & $installer
 ```
 
+To pin an exact release, fetch the script from that release tag and pass the
+version:
+
+```sh
+curl -fsSL https://github.com/eggstack/eggpass/releases/download/vX.Y.Z/install.sh | bash -s -- --version X.Y.Z
+```
+
+```powershell
+$installer = Join-Path $env:TEMP "eggpass-install.ps1"
+Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/eggstack/eggpass/releases/download/vX.Y.Z/install.ps1" -OutFile $installer
+& $installer -Version X.Y.Z
+```
+
 The default binary path is
 `~/.local/bin` on Unix and `%LOCALAPPDATA%\Eggpass` on Windows. The Bash
 installer adds a PATH block to a Bash or Zsh profile when needed; on Windows,
 add the directory to `PATH` yourself. Prebuilt installs do not need Rust. The
 Bash installer needs `curl` and `sha256sum` or `shasum`.
 
-For a pinned version, a system-wide install, PATH help, and the Cargo fallback
-rules, see [Updating](docs/updating.md#installers).
+For a system-wide install, PATH help, and the Cargo fallback rules, see
+[Updating](docs/updating.md#installers).
 
 Or use cargo:
 
