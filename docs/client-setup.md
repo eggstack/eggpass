@@ -1,8 +1,8 @@
 # Client setup
 
-`eggpass` exposes an OpenAI-compatible API at
-`http://127.0.0.1:8484/v1`. Start the server, then configure your client with
-the base URL, a client key, and a model ID from `GET /v1/models`.
+`eggpass` exposes an OpenAI-compatible API at `http://127.0.0.1:8484/v1`.
+Start the server, then configure your client with the base URL, a client key,
+and a model ID from `GET /v1/models`.
 
 ```sh
 eggpass login
@@ -11,15 +11,12 @@ eggpass run
 export EGGPASS_API_KEY='paste-the-key-here'
 ```
 
-The client must send the key as `Authorization: Bearer <key>` or `X-Api-Key:
-<key>`. `eggpass` refuses to start without a configured key.
-
-Both `/v1/chat/completions` and `/chat/completions` are accepted. Use the base
-URL shown above for clients that expect the standard OpenAI path.
+Send the key as `Authorization: Bearer <key>` or `X-Api-Key: <key>`.
+`eggpass` refuses to start without a configured key. Both
+`/v1/chat/completions` and `/chat/completions` are accepted, so use the base
+URL above for clients that expect the standard OpenAI path.
 
 ## Find model IDs
-
-Fetch the live catalogue using your key:
 
 ```sh
 curl http://127.0.0.1:8484/v1/models \
@@ -27,8 +24,8 @@ curl http://127.0.0.1:8484/v1/models \
 ```
 
 The response combines usable catalogues from signed-in providers. Provider
-availability and normalization can affect which entries appear. Use an ID
-from the response in your client configuration.
+availability and normalization can affect which entries appear. Use an ID from
+the response in your client configuration.
 
 ## OpenAI SDK
 
@@ -50,7 +47,7 @@ answer = client.chat.completions.create(
 print(answer.choices[0].message.content)
 ```
 
-For streaming, set `stream=True` and iterate over the returned chunks:
+For streaming, set `stream=True` and iterate over the chunks:
 
 ```python
 stream = client.chat.completions.create(
@@ -84,9 +81,9 @@ console.log(answer.choices[0]?.message.content);
 
 ## OpenCode
 
-Add an OpenAI-compatible provider to `~/.config/opencode/opencode.json`. Replace
-the example model ID and API key with your values. Do not commit a config file
-that contains a real key.
+Add an OpenAI-compatible provider to `~/.config/opencode/opencode.json`.
+Replace the example model ID and API key with your values, and do not commit a
+config file that contains a real key.
 
 ```json
 {
@@ -132,43 +129,39 @@ curl http://127.0.0.1:8484/v1/responses \
 
 ## Thinking levels and tool calls
 
-Discover per-model thinking levels with the authenticated `GET /v1/models`
-request shown above. Eggpass keeps the provider's native metadata and adds a
-common, additive projection when effort levels are published:
+`GET /v1/models` reports per-model thinking levels. Eggpass keeps the
+provider's native metadata and adds a common projection:
 
 - ChatGPT native fields: `supported_reasoning_levels[].effort` and
   `default_reasoning_level`.
 - Grok native fields: `capabilities.reasoning_effort` and
   `capabilities.default_reasoning_effort`.
-- Eggpass's common fields: `reasoning.supported_efforts` and, only when the
+- Eggpass common fields: `reasoning.supported_efforts` and, only when the
   provider supplies a default, `reasoning.default_effort`.
 
-Effort labels (including new labels) and their provider order are preserved.
-The common object is a sourced projection, not a claim of full OpenRouter
-metadata conformance. Eggpass does not infer `default_enabled` or `mandatory`;
-those behavioral properties are omitted because the supported provider
-catalogue fields do not establish them. The previous
-`capabilities.reasoning` alias is retained when no provider field already
-occupies that location.
+Effort labels and their provider order are preserved. The projection is
+sourced, not a claim of full OpenRouter metadata conformance; `default_enabled`
+and `mandatory` are omitted because the provider catalogues do not establish
+them. The previous `capabilities.reasoning` alias is kept when no provider
+field already occupies that location.
 
-For Chat Completions, send `reasoning_effort` using a level listed for that
-model. For example:
+For Chat Completions, send `reasoning_effort` with a level listed for that
+model:
 
 ```json
 {"model":"MODEL_ID_FROM_V1_MODELS","messages":[{"role":"user","content":"Think carefully about this."}],"reasoning_effort":"high"}
 ```
 
 ChatGPT requests are translated to the Responses API's `reasoning.effort`;
-Grok receives the Chat Completions effort value unchanged. Eggpass does not
-validate levels locally, so the upstream remains authoritative when a value is
-unsupported. Generic OpenAI-compatible clients may ignore custom model
-metadata or may not show a thinking-level selector; client UI support varies.
-Returned reasoning may be available in `reasoning_content`, depending on the
-provider and model.
+Grok receives the Chat Completions value unchanged. Eggpass does not validate
+levels locally, so the upstream stays authoritative. Generic clients may
+ignore custom model metadata or omit a thinking-level selector. Returned
+reasoning may appear in `reasoning_content`, depending on the provider and
+model.
 
 Tool calls use the Chat Completions format. The client should send the
-assistant's tool call back with the tool result and its `tool_call_id`, as
-required by the OpenAI API.
+assistant's tool call back with the tool result and its `tool_call_id`, as the
+OpenAI API requires.
 
 ## curl
 

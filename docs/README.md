@@ -1,25 +1,22 @@
 # Documentation
 
-| Document | Contents |
-| --- | --- |
-| [commands.md](commands.md) | Command syntax, options, exit codes, and effects |
-| [client-setup.md](client-setup.md) | Connect OpenAI SDK, OpenCode, Cline, Continue, or curl |
-| [configuration.md](configuration.md) | Settings and files on disk |
-| [eggpool.md](eggpool.md) | EggPool reverse-tunnel enrollment contract and security model |
-| [how-it-works.md](how-it-works.md) | Routing, translation, authentication, and streaming |
-| [updating.md](updating.md) | Update verification and rollback |
-| [troubleshooting.md](troubleshooting.md) | Common errors and fixes |
-
-## Choose a guide
+Install and run eggpass from the [README](../README.md) first. Then pick the
+guide that matches your task.
 
 | You want to... | Read |
 | --- | --- |
-| Install and run eggpass | The [README](../README.md) quick start |
-| Connect a client | [client-setup.md](client-setup.md) |
-| Change providers or settings | [configuration.md](configuration.md) |
+| Use a command, flag, or exit code | [commands.md](commands.md) |
+| Connect the OpenAI SDK, OpenCode, Cline, Continue, or curl | [client-setup.md](client-setup.md) |
+| Change providers, routing, or timeouts | [configuration.md](configuration.md) |
 | Connect EggPass to EggPool | [eggpool.md](eggpool.md) |
-| Understand routing and security | [how-it-works.md](how-it-works.md) |
+| Understand routing, translation, and security | [how-it-works.md](how-it-works.md) |
+| Install an update or roll back | [updating.md](updating.md) |
 | Fix an error | [troubleshooting.md](troubleshooting.md) |
-| Update eggpass | [updating.md](updating.md) |
-| Use the Rust `eggpass-auth` library | [Rust auth guide](../crates/eggpass-auth/README.md) |
-| Use the Python `eggpass-auth` library | [Python auth guide](https://github.com/eggstack/eggpass/blob/main/python/eggpass-auth/README.md) |
+| Use the Rust `eggpass-auth` library | [crates/eggpass-auth/README.md](../crates/eggpass-auth/README.md) |
+| Use the Python `eggpass-auth` library | [python/eggpass-auth/README.md](../python/eggpass-auth/README.md) |
+
+## Maintainer guides
+
+| Document | Contents |
+| --- | --- |
+| [releasing.md](releasing.md) | Release gates, tagging, and publication |

@@ -1,10 +1,14 @@
 # Commands
 
-`eggpass` runs the proxy on your machine, but sends inference requests to the provider selected by the model route. Prompts are transmitted to xAI or ChatGPT; they do not stay on the machine. See [configuration.md](configuration.md) for routing and network settings.
+`eggpass` runs the proxy on your machine but sends inference requests to the
+provider selected by the model route. Prompts are transmitted to xAI or
+ChatGPT; they do not stay on the machine. See
+[configuration.md](configuration.md) for routing and network settings.
 
 ## Start here
 
-A client key is required before the server can start. Create one, sign in to a provider, then start the server:
+A client key is required before the server can start. Create one, sign in to a
+provider, then start the server:
 
 ```sh
 eggpass key add laptop          # copy the key; it is shown only once
@@ -12,7 +16,12 @@ eggpass login --provider xai
 eggpass run
 ```
 
-Point an OpenAI-compatible client at `http://127.0.0.1:8484/v1` and send the key as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. The server listens on loopback by default. See [configuration.md](configuration.md) before binding it to a network interface.
+Point an OpenAI-compatible client at `http://127.0.0.1:8484/v1` and send the
+key as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. A `key` query
+parameter is also accepted for clients that cannot set headers, but it can
+leak into logs and history, so prefer a header. The server listens on loopback
+by default. See [configuration.md](configuration.md) before binding it to a
+network interface.
 
 ## Global options
 
@@ -24,7 +33,7 @@ Point an OpenAI-compatible client at `http://127.0.0.1:8484/v1` and send the key
 | `--help`, `-h` | Show help. |
 | `--version`, `-V` | Show the version. |
 
-Global options can appear before or after the command. For example:
+Global options can appear before or after the command:
 
 ```sh
 eggpass --provider xai login
@@ -42,11 +51,23 @@ eggpass logout                         # choose a signed-in provider
 eggpass logout --provider openai
 ```
 
-Without `--provider`, `login` offers enabled providers and `logout` offers providers with stored credentials. x.ai uses the device-code flow by default when available; ChatGPT uses a browser flow. If the browser cannot reach the callback listener (for example, when signing in from another computer), copy the entire callback URL from the browser address bar and paste it into the waiting CLI. ChatGPT requires the full URL, not only its authorization code. `--device` and `--oauth` cannot be combined. Signing in again replaces that provider's stored credentials.
+Without `--provider`, `login` offers enabled providers and `logout` offers
+providers with stored credentials. x.ai uses the device-code flow by default;
+ChatGPT uses a browser flow. If the browser cannot reach the callback listener,
+copy the whole callback URL from the address bar and paste it into the waiting
+CLI. ChatGPT requires the full URL, not only the authorization code.
+`--device` and `--oauth` cannot be combined. Signing in again replaces that
+provider's stored credentials.
 
-`logout` attempts provider-side revocation, then removes the local credential. Revocation is best-effort, so a failed revocation does not prevent local removal. A running server stays up, but requests to the signed-out provider will fail until you sign in again.
+`logout` attempts provider-side revocation, then removes the local credential.
+Revocation is best-effort, so a failed revocation does not prevent local
+removal. A running server stays up, but requests to the signed-out provider
+fail until you sign in again.
 
-**Exit codes:** `login` returns `0` on success or cancellation, `1` on failure, and `2` if device flow is requested for a provider that does not support it. `logout` returns `0` on success, cancellation, or failed provider-side revocation. Credential read or removal errors return `1`.
+**Exit codes:** `login` returns `0` on success or cancellation, `1` on failure,
+and `2` if device flow is requested for a provider that does not support it.
+`logout` returns `0` on success, cancellation, or failed provider-side
+revocation. Credential read or removal errors return `1`.
 
 ## `refresh`
 
@@ -55,7 +76,15 @@ eggpass refresh                         # choose a signed-in provider
 eggpass refresh --provider openai       # select one directly
 ```
 
-`refresh` forces an OAuth credential refresh immediately, even when the access token is not near expiry. It does not send an inference request or remove the existing credentials. Without `--provider`, the picker lists providers with stored credentials; cancelling does nothing. A successful refresh stores rotated credentials. If the provider rejects the refresh or the stored credentials have no refresh token, run `eggpass login --provider <ID>` to sign in again. The command returns `1` when an explicitly selected provider cannot be refreshed; with no selected provider and no stored credentials, it prints `Not logged in.` and returns `0`.
+`refresh` forces an OAuth credential refresh immediately, even when the access
+token is not near expiry. It sends no inference request and keeps the existing
+credentials. Without `--provider`, the picker lists providers with stored
+credentials; cancelling does nothing. A successful refresh stores rotated
+credentials. If the provider rejects the refresh, or the stored credentials
+have no refresh token, run `eggpass login --provider <ID>`. The command
+returns `1` when an explicitly selected provider cannot be refreshed. With no
+selected provider and no stored credentials, it prints `Not logged in.` and
+returns `0`.
 
 ## `status`
 
@@ -63,7 +92,9 @@ eggpass refresh --provider openai       # select one directly
 eggpass status
 ```
 
-Shows stored account state and daemon state, including the live address and port when running, plus the configured authentication state. It may contact signed-in providers to count available models. It does not show API keys or OAuth tokens.
+Shows stored account state, the live address and port when the daemon is
+running, and the configured authentication state. It may contact signed-in
+providers to count available models. It never prints API keys or OAuth tokens.
 
 **Exit code:** `0` if the command completes.
 
@@ -72,20 +103,68 @@ Shows stored account state and daemon state, including the live address and port
 ```sh
 eggpass usage                         # query all enabled providers
 eggpass usage --provider xai          # query one provider
-eggpass usage --json                 # machine-readable report
+eggpass usage --json                  # machine-readable report
 ```
 
-`eggpass usage` first requests the running daemon's usage report, reusing its in-memory cached snapshot when available. A stale last-successful snapshot is shown with a warning on stderr. The CLI falls back to direct provider collection when the daemon is stopped or stale, the private runtime usage credential is missing or unreadable, or an older daemon returns `404`; after a connection failure it falls back only if a state recheck confirms the daemon is stopped or stale. Other daemon errors, rejected credentials, and malformed reports are surfaced rather than bypassed. By default it queries only providers enabled in configuration. `--provider` can select one enabled provider; selecting a disabled provider, or running the command when none are enabled, returns an actionable configuration error. Human-readable output shows the percentage and bar for the allowance left, plus each available reset time and countdown; JSON preserves the provider-reported fields. For x.ai, the per-product breakdown is printed as plain rows under a heading that names the pool it divides, such as `Usage breakdown (share of the weekly pool)`: each row is that product's percentage of the same pool, not a separate allowance with a remainder of its own. On the default xAI `api` upstream, the reported consumer-subscription quota is separate from inference requests, which are billed to the xAI API tier. The report's caption reflects the configured upstream. If quota is unavailable, the report may include the latest inference HTTP status kept by the daemon in memory. That endpoint reports only per-provider client-facing HTTP status codes, not prompts or response bodies.
+`eggpass usage` first asks the running daemon for its usage report and reuses
+the in-memory snapshot when available. A stale last-successful snapshot is
+shown with a warning on stderr. The CLI falls back to direct provider
+collection when the daemon is stopped or stale, the private runtime usage
+credential is missing or unreadable, or an older daemon returns `404`. After a
+connection failure it falls back only if a state recheck confirms the daemon is
+stopped or stale. Other daemon errors, rejected credentials, and malformed
+reports are surfaced rather than bypassed.
 
-**Exit codes:** `0` if at least one provider is signed in and not every selected provider failed operationally, `1` if every selected provider failed operationally, `2` if none is signed in.
+By default the command queries only providers enabled in configuration.
+`--provider` selects one enabled provider; selecting a disabled provider, or
+running with none enabled, returns an actionable configuration error.
 
-### Authenticated daemon endpoint: GET /v1/usage
+Human-readable output shows the percentage and bar for the allowance left, plus
+each available reset time and countdown. JSON preserves the provider-reported
+fields. For x.ai, the per-product breakdown is printed as plain rows under a
+heading that names the pool it divides, such as
+`Usage breakdown (share of the weekly pool)`. Each row is that product's
+percentage of the same pool, not a separate allowance with its own remainder.
+On the default xAI `api` upstream, the consumer-subscription quota reported
+here is separate from inference requests, which are billed to the xAI API
+tier. If quota is unavailable, the report may include the latest inference
+HTTP status kept by the daemon in memory. That endpoint reports only
+per-provider client-facing status codes, never prompts or response bodies.
 
-The daemon also serves `GET /v1/usage` for clients that need a usage report over HTTP. A configured or issued regular client key has its normal full-route access, using `Authorization: Bearer <key>` or `X-Api-Key: <key>`. The CLI's separate runtime usage credential is sent as `Authorization: Bearer <token>` and is accepted only for a bodyless `GET /v1/usage`; it is not listed with regular keys and cannot start the daemon. The response body uses the same `{"providers":[...]}` JSON structure as `eggpass usage --json`; it includes only enabled providers. If every provider is disabled, the endpoint returns a completed empty list. OpenAI/ChatGPT usage is queried only when that provider is enabled; the optional Codex app-server result may describe a different account from Eggpass's inference credential.
+**Exit codes:** `0` if at least one provider is signed in and not every
+selected provider failed operationally, `1` if every selected provider failed
+operationally, `2` if none is signed in.
 
-A complete report is retained only in daemon memory for 600 seconds from completion. Cache hits do not contact providers. A cold or expired request starts one shared refresh and its initiating client waits at most 30 seconds; if still running, that client receives `504` and the refresh continues. Other requests while it is active receive `202` with `Retry-After`. Timed-out providers alone are retried, for at most three retries after the initial attempt, spaced 5, 15, and 30 seconds apart. xAI usage HTTP requests have bounded 15-second request/body timeouts (and a 5-second connect cap); OAuth refresh requests have a 60-second total deadline, and the optional local Codex session has an 8-second deadline.
+### Daemon endpoint: GET /v1/usage
 
-On success, responses include `Cache-Control: private, no-store`, `X-Eggpass-Usage-Age` (integer seconds), and `X-Eggpass-Usage-Updated-At` (RFC 3339 UTC). `last_inference` is attached from the daemon's current in-memory state on each response. After all timeout retries fail, the last successful report is returned with `X-Eggpass-Usage-Stale: true` during a 600-second cooldown; if no successful report exists, the endpoint returns `503` with `Retry-After`. A process restart clears the snapshot and cooldown. There is no polling, disk persistence, or force-refresh operation.
+The daemon serves `GET /v1/usage` for clients that need the report over HTTP.
+A configured or issued client key has its normal full-route access. The CLI's
+separate runtime usage credential is accepted only for a bodyless
+`GET /v1/usage`; it is not listed with regular keys and cannot start the
+daemon. The response body uses the same `{"providers":[...]}` structure as
+`eggpass usage --json` and includes only enabled providers. If every provider
+is disabled, the endpoint returns a completed empty list. OpenAI/ChatGPT usage
+is queried only when that provider is enabled. The optional Codex app-server
+result may describe a different account from Eggpass's inference credential.
+
+A complete report stays in daemon memory for 600 seconds from completion. A
+cache hit does not contact providers. A cold or expired request starts one
+shared refresh, and its initiating client waits at most 30 seconds; after that
+it receives `504` while the refresh continues. Other requests during the
+refresh receive `202` with `Retry-After`. Timed-out providers alone are
+retried, at most three times after the initial attempt, spaced 5, 15, and 30
+seconds apart. xAI usage requests have 15-second request and body timeouts and
+a 5-second connect cap; OAuth refresh has a 60-second total deadline; the
+optional local Codex session has an 8-second deadline.
+
+Successful responses include `Cache-Control: private, no-store`,
+`X-Eggpass-Usage-Age` in integer seconds, and `X-Eggpass-Usage-Updated-At` in
+RFC 3339 UTC. `last_inference` is attached from current daemon state on every
+response. If every retry fails, the last successful report is returned with
+`X-Eggpass-Usage-Stale: true` during a 600-second cooldown; when no successful
+report exists, the endpoint returns `503` with `Retry-After`. A process
+restart clears the snapshot and cooldown. There is no polling, disk
+persistence, or force-refresh operation.
 
 ## `probe`
 
@@ -94,17 +173,45 @@ eggpass probe media --provider xai --model grok-imagine-image-2.0
 eggpass probe media --provider openai --model gpt-image-2.5-sunburst --json
 ```
 
-`eggpass probe media` asks a provider directly whether its subscription serves a native media endpoint, without going through the proxy. That distance is the point: a media route that is not declared is refused with the proxy's own `404` before any upstream request, so a request through the daemon measures enablement rather than the provider. The probe sends one request on the candidate path (`POST /v1/images/generations` for both providers) using the token already stored for that provider. No client key is involved, and no response body is printed, stored, or written to a fixture.
+`eggpass probe media` asks a provider directly whether its subscription serves a
+native media endpoint, without going through the proxy. The distinction
+matters: the proxy refuses an undeclared media route with its own `404` before
+any upstream request, so a request through the daemon measures enablement
+rather than the provider. The probe sends one request on the candidate path
+(`POST /v1/images/generations` for both providers) using the token already
+stored for that provider. No client key is involved, and no response body is
+printed, stored, or written to a fixture.
 
-`--model` is required and has no default, because a vendor's current slug changes faster than this document; take it from the provider's own guide and record it with the result. A slug is accepted only when it is letters, digits, dots, underscores, and hyphens. `--path` is optional and must match the provider's candidate path. `--body` reads a JSON request object from a file instead of the provider's documented minimal body, and sets its `model` to `--model`, so the two cannot disagree. The default bodies differ because the two documents do: x.ai's image guide shows `model` and `prompt` and answers `400` to an OpenAI-shaped `size`.
+`--model` is required and has no default, because provider slugs change. Take
+it from the provider's guide and record it with the result. A slug may contain
+only letters, digits, dots, underscores, and hyphens. `--path` is optional and
+must match the provider's candidate path. `--body` reads a JSON request object
+from a file instead of the provider's minimal body and sets its `model` to
+`--model`, so the two cannot disagree. The default bodies differ because the
+provider documents differ: x.ai's image guide shows `model` and `prompt` and
+answers `400` to an OpenAI-shaped `size`.
 
-The report names the provider, the candidate path, the method the measurement came from, the request model, the xAI auth mode (`api` or `build`, and `null` for OpenAI), the origin actually contacted, the HTTP status, the content type, the response byte count, whether a `2xx` carried a content type the provider spec accepts, the response's `error.type` and `error.code` when the body is JSON, the UTC date it ran, and the source and scope of the signal. `--json` prints the same fields as one object.
+The report names the provider, candidate path, method, request model, xAI auth
+mode (`api` or `build`, and `null` for OpenAI), origin contacted, HTTP status,
+content type, response byte count, whether a `2xx` carried an accepted content
+type, the response's `error.type` and `error.code` when the body is JSON, the
+UTC date, and the source and scope of the signal. `--json` prints the same
+fields as one object.
 
-Read a result literally. A `2xx` with an accepted content type is provider support for that model on that origin. A `401` or `403` answers a question about credential custody, not about the path. A `404` names either the model or the path, and the record has to say which was sent. A `2xx` with an unaccepted content type is a mismatch, not a success.
+Read a result literally. A `2xx` with an accepted content type is provider
+support for that model on that origin. A `401` or `403` answers a question
+about credential custody, not about the path. A `404` names either the model or
+the path, so the record must say which was sent. A `2xx` with an unaccepted
+content type is a mismatch, not a success.
 
-Stop the daemon with `eggpass stop` first. The probe shares the credential store with the daemon, and two processes refreshing one token can invalidate each other's copy. A running daemon produces a warning on stderr, not a refusal.
+Stop the daemon with `eggpass stop` first. The probe shares the credential
+store with the daemon, and two processes refreshing one token can invalidate
+each other's copy. A running daemon produces a warning on stderr, not a
+refusal.
 
-**Exit codes:** `0` when a report was produced, whatever status the provider returned. `1` when the provider is disabled or not signed in, the model, path, or body is unusable, or the request could not be sent.
+**Exit codes:** `0` when a report was produced, whatever status the provider
+returned. `1` when the provider is disabled or not signed in, the model, path,
+or body is unusable, or the request could not be sent.
 
 ## `run`, `stop`, and `restart`
 
@@ -115,9 +222,16 @@ eggpass stop
 eggpass restart
 ```
 
-`run` and `restart` require at least one client key, either from `eggpass key add` or from `api_key` in the config file. `run` reports if the daemon is already running. The daemon uses a PID file and log file; it does not require launchd or systemd. On Unix, `stop` requests a graceful shutdown and force-stops the daemon if it does not exit within 10 seconds. On Windows, `stop` terminates the daemon process directly, so in-flight requests may be interrupted. `restart` checks for a key before stopping the current daemon.
+`run` and `restart` require at least one client key, either from
+`eggpass key add` or from `api_key` in the config file. `run` reports when the
+daemon is already running. The daemon uses a PID file and a log file; it does
+not require launchd or systemd. On Unix, `stop` requests a graceful shutdown
+and force-stops the daemon if it does not exit within 10 seconds. On Windows,
+`stop` terminates the daemon directly, so in-flight requests may be
+interrupted. `restart` checks for a key before stopping the current daemon.
 
-**Exit codes:** `run` and `restart` return `0` when running and `1` on failure. `stop` returns `0` if stopped or already stopped, and `1` if stopping fails.
+**Exit codes:** `run` and `restart` return `0` when running and `1` on failure.
+`stop` returns `0` if stopped or already stopped, and `1` if stopping fails.
 
 ## `port` and `host`
 
@@ -128,15 +242,24 @@ eggpass host                 # show the bind address
 eggpass host 0.0.0.0         # bind all IPv4 interfaces
 ```
 
-When the daemon is running, a changed value is applied by restarting it. When it is stopped, the new value takes effect at the next start. The commands validate the new address before stopping a running server and roll back the config if restart fails. A port must be from 1 through 65535. Ports below 1024 require `allow_privileged_port = true`. Hosts must be IP addresses, or `localhost`, `local`, or `loopback` for `127.0.0.1`.
+When the daemon is running, a changed value is applied by restarting it. When
+it is stopped, the new value takes effect at the next start. The commands
+validate the new address before stopping a running server and roll back the
+config if restart fails. A port must be 1 through 65535; ports below 1024
+require `allow_privileged_port = true`. Hosts must be IP addresses, or
+`localhost`, `local`, or `loopback` for `127.0.0.1`.
 
-Loopback is the safer default. Binding outside loopback exposes the proxy and the provider accounts it can use to the network, so a client key is required. An SSH tunnel is an alternative:
+Loopback is the safer default. Binding outside loopback exposes the proxy and
+the provider accounts it can use, so a client key is required. An SSH tunnel is
+an alternative:
 
 ```sh
 ssh -L 8484:127.0.0.1:8484 box
 ```
 
-**Exit codes:** `0` if the value is shown or applied, including when already serving it. `1` for an invalid or unavailable address, a write failure, or a failed restart.
+**Exit codes:** `0` if the value is shown or applied, including when already
+serving it. `1` for an invalid or unavailable address, a write failure, or a
+failed restart.
 
 ## `eggpool`
 
@@ -145,11 +268,23 @@ eggpass eggpool --control pool.example:18443 --server-name pool.example --ca ./e
 eggpass eggpool --revoke
 ```
 
-Setup writes non-secret connection settings to [eggpool], creates an EggPass API key for the agent, and prints one epagent1. enrollment ticket to stdout. Treat the ticket as a secret: it contains the one-time enrollment credential and the EggPass API key, and is shown only once. If the daemon is already running on loopback, setup restarts it to activate the tunnel; if it is stopped, setup leaves it stopped. The listener must remain loopback-only while EggPool is enabled. eggpass status reports connection state without printing credentials.
+Setup writes non-secret connection settings to `[eggpool]`, creates an EggPass
+API key for the agent, and prints one `epagent1.` enrollment ticket to stdout.
+Treat the ticket as a secret: it contains the one-time enrollment credential
+and the EggPass API key, and is shown only once. If the daemon is running on
+loopback, setup restarts it to activate the tunnel; if it is stopped, setup
+leaves it stopped. The listener must stay loopback-only while EggPool is
+enabled. `eggpass status` reports connection state without printing
+credentials.
 
---revoke stops a running daemon before removing local enrollment state and the EggPool API key. It restarts only if another EggPass API key remains; otherwise the daemon stays stopped. It does not contact EggPool to revoke a certificate already issued there; that server-side operation must be provided by EggPool.
+`--revoke` stops a running daemon before removing local enrollment state and
+the EggPool API key. It restarts only if another EggPass API key remains;
+otherwise the daemon stays stopped. It does not contact EggPool to revoke a
+certificate already issued there, which is a server-side operation. See
+[eggpool.md](eggpool.md) for the wire contract.
 
-Exit code: 0 on success; 1 if settings, credentials, the CA file, or daemon restart cannot be handled.
+**Exit code:** `0` on success; `1` if settings, credentials, the CA file, or a
+daemon restart cannot be handled.
 
 ## `key`
 
@@ -160,11 +295,22 @@ eggpass key revoke <N>
 eggpass key revoke --all
 ```
 
-`eggpass key` with no action lists keys. New keys are shown once, then only salted hashes are stored. Keep the displayed key somewhere safe and send it to clients in an authorization header. Labels are optional. Key numbers are stable and are not reused. Adding or revoking a key takes effect on the next request without a restart.
+`eggpass key` with no action lists keys. New keys are shown once; only salted
+hashes are stored. Keep the displayed key safe and send it to clients in an
+authorization header. Labels are optional. Key numbers are stable and are not
+reused. Adding or revoking a key takes effect on the next request without a
+restart.
 
-The config file's `api_key`, if set, remains accepted alongside issued keys. Revoking every issued key does not disable that configured key. If there are no issued keys and no configured `api_key`, the running server refuses authenticated API requests with `401`; `GET /health` and `GET /v1/last-inference` remain unauthenticated. The health response is JSON with `status`, `service`, and a `version` string. The last-inference response contains only a map of provider names to their latest client-facing HTTP status codes.
+The config file's `api_key`, if set, remains accepted alongside issued keys.
+Revoking every issued key does not disable that configured key. With no issued
+keys and no configured `api_key`, the running server refuses authenticated API
+requests with `401`; `GET /health` and `GET /v1/last-inference` stay open. The
+health response is JSON with `status`, `service`, and `version`. The
+last-inference response contains only a map of provider names to their latest
+client-facing HTTP status codes.
 
-**Exit code:** `0` on success. `1` if the key store cannot be read or written, or a requested key number does not exist.
+**Exit code:** `0` on success. `1` if the key store cannot be read or written,
+or a requested key number does not exist.
 
 ## `edit`
 
@@ -172,26 +318,40 @@ The config file's `api_key`, if set, remains accepted alongside issued keys. Rev
 eggpass edit
 ```
 
-Opens the config in `$EDITOR`, then `$VISUAL`, then `helix`, `vim`, or `nano`, falling back to `vi`. A value may carry arguments — `EDITOR="code -w"` — which are split from the program and never run through a shell; an unbalanced quote is reported instead of being skipped. The config is validated after the editor exits.
+Opens the config in `$EDITOR`, then `$VISUAL`, then `helix`, `vim`, or `nano`,
+falling back to `vi`. A value may carry arguments, such as `EDITOR="code -w"`.
+They are split from the program and never run through a shell; an unbalanced
+quote is reported instead of skipped. The config is validated after the editor
+exits.
 
-**Exit code:** `0` if the edited config is valid, `1` if the editor fails or validation fails.
+**Exit code:** `0` if the edited config is valid, `1` if the editor or
+validation fails.
 
 ## `croncheck`
 
-Start the daemon only if it is not already running. It is intended for a user crontab, requires a client key, and does not refresh provider tokens itself. Ordinary success is quiet.
+Start the daemon only if it is not already running. It is intended for a user
+crontab, requires a client key, and does not refresh provider tokens itself.
+Ordinary success is quiet.
 
 ```sh
 eggpass croncheck
 ```
 
-For the standard per-user install at `~/.local/bin/eggpass`, add both lines to the same user's crontab (`crontab -e`) to start at boot and check every five minutes:
+For the standard per-user install at `~/.local/bin/eggpass`, add both lines to
+the same user's crontab (`crontab -e`) to start at boot and check every five
+minutes:
 
 ```cron
 @reboot "$HOME/.local/bin/eggpass" croncheck >> "$HOME/.config/eggpass/cron.log" 2>&1
 */5 * * * * "$HOME/.local/bin/eggpass" croncheck >> "$HOME/.config/eggpass/cron.log" 2>&1
 ```
 
-If the binary is elsewhere, replace its path with the absolute path from `command -v eggpass`. These entries assume the default data directory; if you use `EGGPASS_HOME` or `XDG_CONFIG_HOME`, set the same value in the crontab. The running daemon, not `croncheck`, checks enabled xAI/Grok and OpenAI/ChatGPT credentials once a minute and refreshes tokens within five minutes of expiry; see [How it works](how-it-works.md).
+If the binary is elsewhere, use the absolute path from `command -v eggpass`.
+These entries assume the default data directory; if you use `EGGPASS_HOME` or
+`XDG_CONFIG_HOME`, set the same value in the crontab. The running daemon, not
+`croncheck`, checks enabled xAI/Grok and OpenAI/ChatGPT credentials once a
+minute and refreshes tokens within five minutes of expiry. See
+[How it works](how-it-works.md).
 
 **Exit codes:** `0` if already running or started, `1` on failure.
 
@@ -200,9 +360,15 @@ If the binary is elsewhere, replace its path with the absolute path from `comman
 ```sh
 eggpass update              # install the latest release
 eggpass update 0.1.0        # install an exact version
-eggpass update --check      # report the plan without changing files
+eggpass update --check      # show what would change
 ```
 
-The updater uses the published release manifest and checks the downloaded asset's digest for integrity. The digest does not prove who published it. It does not restart a running daemon, so that process keeps the old binary until restarted. Cargo-managed installations cannot be replaced by this updater. See [updating.md](updating.md) for verification details.
+The updater uses the published release manifest and checks the downloaded
+asset's digest for integrity. The digest does not prove who published it. It
+does not restart a running daemon, so that process keeps the old binary until
+restarted. Cargo-managed installations cannot be replaced by this updater. See
+[updating.md](updating.md) for verification details and installer options.
 
-**Exit codes:** `0` when updated or when `--check` completes, `1` if the release is unavailable, verification fails, or this installation cannot be updated.
+**Exit codes:** `0` when updated or when `--check` completes, `1` if the
+release is unavailable, verification fails, or this installation cannot be
+updated.

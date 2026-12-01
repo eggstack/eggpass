@@ -174,6 +174,6 @@ The Python package in `python/eggpass-auth` has its own version and uses the
 `eggpass-auth-python-vX.Y.Z` tag. Keep `pyproject.toml` and its `Cargo.toml`
 versions equal. The PyPI workflow validates five stable-ABI wheels (Linux
 x86_64/aarch64, macOS x86_64/arm64, Windows x86_64) and an sdist; CI tests
-them on CPython 3.11–3.15. Configure the PyPI Trusted Publisher and protected
+them on CPython 3.11 through 3.15. Configure the PyPI Trusted Publisher and protected
 GitHub `pypi` environment before first publication. A published matching GitHub
 release triggers the verified-files publish job using PyPI Trusted Publishing.
