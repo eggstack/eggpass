@@ -1,19 +1,11 @@
-//! Small time helpers.
-//!
-//! `eggpass` deliberately avoids a date/time crate: the only things it needs
-//! are "now" in unix seconds, converting an RFC 3339 timestamp (the format the
-//! official Grok CLI writes) into unix seconds, printing a log timestamp, and
-//! reading the local UTC offset so a quota reset time can be shown in the
-//! user's own timezone.
-//!
-//! The local offset is resolved with `libc::localtime` at the requested
-//! instant, so daylight-saving changes use the offset in force then.
+//! Time helpers for timestamps, log output, and quota resets.
+//! Local UTC offsets are resolved at the requested instant, so daylight-saving
+//! transitions use the offset in force then.
 
 use std::str::FromStr;
 
 use toml::value::{Datetime, Offset};
 
-/// The month abbreviations, in order.
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -25,7 +17,6 @@ const MONTHS: [&str; 12] = [
 #[cfg(unix)]
 static TZ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The current time as seconds since the unix epoch.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -33,9 +24,7 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Days between the unix epoch and a civil date.
-///
-/// Howard Hinnant's `days_from_civil`, valid for any Gregorian date.
+/// Howard Hinnant's Gregorian `days_from_civil` conversion, valid for any date.
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -46,7 +35,6 @@ pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146097 + day_of_era - 719468
 }
 
-/// The civil date that is `days` after the unix epoch.
 pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let days = days + 719468;
     let era = if days >= 0 { days } else { days - 146096 } / 146097;
@@ -66,9 +54,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// Parse an RFC 3339 timestamp into seconds since the unix epoch.
-///
-/// A timestamp without an offset is treated as UTC.
+/// Timestamps without an offset are treated as UTC.
 pub fn parse_rfc3339_to_unix(text: &str) -> Option<i64> {
     let parsed = Datetime::from_str(text).ok()?;
     let date = parsed.date?;
@@ -85,7 +71,6 @@ pub fn parse_rfc3339_to_unix(text: &str) -> Option<i64> {
     Some(seconds - offset_seconds)
 }
 
-/// Format seconds since the unix epoch as an RFC 3339 UTC timestamp.
 pub fn format_rfc3339(unix: i64) -> String {
     let days = unix.div_euclid(86_400);
     let rest = unix.rem_euclid(86_400);
@@ -98,7 +83,6 @@ pub fn format_rfc3339(unix: i64) -> String {
     )
 }
 
-/// Render a duration the way `eggpass status` shows it.
 pub fn humanize_duration(seconds: i64) -> String {
     let seconds = seconds.max(0);
     let hours = seconds / 3_600;
@@ -113,37 +97,22 @@ pub fn humanize_duration(seconds: i64) -> String {
     }
 }
 
-/// The offset from UTC, in seconds, that the local zone was at `unix`.
-///
-/// `None` when the platform cannot tell us — the caller falls back to UTC.
-///
-/// The offset is looked up at the instant asked for rather than at the
-/// current one, so a time on the far side of a daylight-saving change
-/// carries the offset that was in force then.
+/// `None` when the platform cannot provide the offset; callers fall back to UTC.
 #[cfg(unix)]
 pub fn local_offset_seconds(unix: i64) -> Option<i64> {
     offset_at(unix)
 }
 
-/// The offset from UTC, in seconds, that the local zone was at `unix`.
-///
 /// A platform without a usable local zone falls back to UTC.
 #[cfg(not(unix))]
 pub fn local_offset_seconds(_unix: i64) -> Option<i64> {
     None
 }
 
-/// The offset from UTC in a named zone, at `unix`.
+/// Apply `zone` only for this lookup and restore the process's `TZ` afterward.
 ///
-/// This is the tested primitive: the zone is applied for the lookup only, and
-/// the process's own `TZ` is restored before the function returns.
-///
-/// # Safety of the environment
-///
-/// `TZ` is process-global. This function sets it, reads it back and restores
-/// it, but another thread reading `TZ` at the same time would see the
-/// temporary value. It is meant for tests and for one-off lookups, not for
-/// concurrent use.
+/// `TZ` is process-global; another thread reading it during the change sees
+/// the temporary zone, so do not use this alongside other `TZ` readers.
 #[cfg(all(test, unix))]
 pub fn local_offset_seconds_in(zone: &str, unix: i64) -> Option<i64> {
     let _guard = tz_lock();
@@ -167,20 +136,17 @@ pub fn local_offset_seconds_in(zone: &str, unix: i64) -> Option<i64> {
     offset
 }
 
-/// The lock that serialises the reads of, and the moves of, `TZ`.
 #[cfg(unix)]
 fn tz_lock() -> std::sync::MutexGuard<'static, ()> {
     TZ_LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-/// The offset from UTC, in seconds, at `unix`, in the process's own zone.
 #[cfg(unix)]
 fn offset_at(unix: i64) -> Option<i64> {
     let _guard = tz_lock();
     offset_at_locked(unix)
 }
 
-/// The offset from UTC, in seconds, at `unix`, in the process's own zone.
 ///
 /// The caller holds the lock.
 ///
@@ -209,14 +175,9 @@ fn offset_at_locked(unix: i64) -> Option<i64> {
     Some(offset)
 }
 
-/// Format a local date and time, as `Nov 18, 09:00`.
-///
-/// The offset is a parameter rather than something looked up here, so that
-/// the rendering can be checked against a fixed zone instead of against
-/// whatever the machine happens to be in.
-///
-/// The year is printed only when it differs from the year of `now`: a reset
-/// that lands in January would otherwise read as a date in the past.
+/// Format using the supplied offset so output can be tested independently of
+/// the machine's zone. Show the year when it differs, so January resets are not
+/// mistaken for dates in the past.
 pub fn format_local_datetime(unix: i64, now: i64, offset: i64) -> String {
     let (year, month, day, hour, minute) = civil_parts(unix + offset);
     let (now_year, _, _, _, _) = civil_parts(now + offset);
@@ -231,7 +192,6 @@ pub fn format_local_datetime(unix: i64, now: i64, offset: i64) -> String {
     }
 }
 
-/// Format a local date and time in a named zone, as `Nov 18, 09:00`.
 #[cfg(all(test, unix))]
 pub fn format_local_datetime_in(zone: &str, unix: i64, now: i64) -> String {
     let offset = local_offset_seconds_in(zone, unix).unwrap_or(0);
@@ -250,13 +210,11 @@ pub fn format_utc_offset(offset: i64) -> String {
     format!("UTC{sign}{:02}:{:02}", total / 3_600, (total % 3_600) / 60)
 }
 
-/// Format the local offset from UTC in a named zone, as `UTC+01:00`.
 #[cfg(all(test, unix))]
 pub fn format_local_offset_in(zone: &str, unix: i64) -> String {
     format_utc_offset(local_offset_seconds_in(zone, unix).unwrap_or(0))
 }
 
-/// The year, month, day, hour and minute of a unix timestamp, as UTC fields.
 fn civil_parts(unix: i64) -> (i64, i64, i64, i64, i64) {
     let days = unix.div_euclid(86_400);
     let rest = unix.rem_euclid(86_400);
@@ -264,7 +222,6 @@ fn civil_parts(unix: i64) -> (i64, i64, i64, i64, i64) {
     (year, month, day, rest / 3_600, (rest % 3_600) / 60)
 }
 
-/// The abbreviation of a month number.
 fn month_name(month: i64) -> &'static str {
     match month {
         1..=12 => MONTHS[(month - 1) as usize],
@@ -324,7 +281,6 @@ mod tests {
         assert_eq!(parse_rfc3339_to_unix(""), None);
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn the_offset_is_zero_at_utc() {
@@ -332,18 +288,14 @@ mod tests {
         assert_eq!(local_offset_seconds_in("UTC0", 1_794_546_738), Some(0));
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn a_known_offset_is_applied() {
-        // A POSIX `TZ` string spells the offset the other way round: the
-        // value is the time to add to the local time to reach UTC, so a zone
-        // two hours ahead of UTC is `UTC-02:00`.
+        // POSIX TZ offsets are inverted: `UTC-02:00` represents a zone two hours ahead.
         let summer = parse_rfc3339_to_unix("2026-07-01T12:00:00Z").unwrap();
         assert_eq!(local_offset_seconds_in("UTC-02:00", summer), Some(7_200));
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn a_negative_offset_is_applied() {
@@ -354,7 +306,6 @@ mod tests {
         );
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn dst_is_resolved_at_the_instant() {
@@ -372,7 +323,6 @@ mod tests {
         );
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn the_local_time_is_the_utc_time_plus_the_offset() {
@@ -384,7 +334,6 @@ mod tests {
         assert_eq!(format_local_offset_in("UTC-01:00", unix), "UTC+01:00");
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn the_year_appears_only_when_it_differs() {
@@ -402,7 +351,6 @@ mod tests {
         );
     }
 
-    /// A platform without a local zone cannot answer this.
     #[cfg(unix)]
     #[test]
     fn a_zero_offset_reads_as_utc() {
@@ -413,8 +361,6 @@ mod tests {
 
     #[test]
     fn an_impossible_local_time_falls_back_to_utc() {
-        // A platform that cannot tell us the offset renders in UTC, and says
-        // so rather than guessing at one.
         assert_eq!(format_utc_offset(0), "UTC");
 
         let unix = parse_rfc3339_to_unix("2026-11-18T08:00:00Z").unwrap();

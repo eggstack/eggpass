@@ -1,11 +1,5 @@
-//! The providers `eggpass` can authenticate against and route to.
-//!
-//! A provider is described by a [`ProviderSpec`]: where its OAuth endpoints
-//! live, what it expects in a request body, how its model catalogue is shaped,
-//! and which inference paths it serves natively. Everything else in the
-//! program — the login flow, the credential store, the router — is written
-//! against the spec rather than against a particular provider, so adding a
-//! third provider is a matter of writing one more spec.
+//! Provider specs centralize OAuth, request, catalogue, and inference differences.
+//! Shared auth and routing code operate against the spec.
 
 pub mod media_probe;
 pub mod openai;
@@ -14,7 +8,6 @@ pub mod xai;
 
 use serde_json::Value;
 
-/// The providers this build knows about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProviderId {
     /// x.ai, reached with the public Grok CLI client id.
@@ -42,7 +35,6 @@ impl<'de> serde::Deserialize<'de> for ProviderId {
 }
 
 impl ProviderId {
-    /// The identifier used in configuration and on disk.
     pub fn as_str(self) -> &'static str {
         match self {
             ProviderId::Xai => "xai",
@@ -50,7 +42,6 @@ impl ProviderId {
         }
     }
 
-    /// The name shown to the user.
     pub fn display_name(self) -> &'static str {
         match self {
             ProviderId::Xai => "x.ai",
@@ -58,7 +49,6 @@ impl ProviderId {
         }
     }
 
-    /// Parse the configuration-file spelling of a provider.
     pub fn parse(value: &str) -> Option<ProviderId> {
         match value {
             "xai" | "x.ai" | "grok" => Some(ProviderId::Xai),
@@ -73,7 +63,6 @@ impl ProviderId {
     }
 }
 
-/// How a provider's model catalogue is shaped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogueKind {
     /// `{"data": [{"id": "..."}]}` — the OpenAI-compatible shape.
@@ -83,7 +72,6 @@ pub enum CatalogueKind {
     SlugArray,
 }
 
-/// Which inference paths a provider serves natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativePaths {
     /// Both `/v1/chat/completions` and `/v1/responses`.
@@ -93,31 +81,16 @@ pub enum NativePaths {
     ResponsesOnly,
 }
 
-/// An endpoint a provider serves outside the two inference paths.
-///
-/// Media endpoints are declared by the provider because whether a subscription
-/// may call one is the provider's call, not ours. The list is empty until the
-/// endpoint has been confirmed against a live account; an entry that has not
-/// been probed would ship a route that answers `403` to users.
+/// Media endpoints are declared only after live-account confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaPath {
-    /// The HTTP method the endpoint takes.
     pub method: &'static str,
-    /// The path, including the `/v1` prefix.
     pub path: &'static str,
-    /// The content types the endpoint answers with.
-    ///
-    /// A response outside this list is a shape the proxy does not understand,
-    /// so it is refused rather than streamed to the client under a wrong
-    /// `Content-Type`.
     pub response_types: &'static [&'static str],
 }
 
-/// Whether a response content type is one a media route declared.
-///
-/// A media route and the out-of-band probe have to judge an answer by the same
-/// rule, or a probe result would not predict what the route does with the same
-/// answer. Optional parameters such as `charset` are ignored.
+/// Routes and probes use the same media-type check; optional parameters such
+/// as `charset` are ignored.
 pub fn content_type_matches(response_types: &[&str], content_type: Option<&str>) -> bool {
     let Some(content_type) = content_type else {
         return false;
@@ -132,87 +105,46 @@ pub fn content_type_matches(response_types: &[&str], content_type: Option<&str>)
         .any(|expected| media_type.eq_ignore_ascii_case(expected))
 }
 
-/// What a provider demands of a request body.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequestPolicy {
-    /// Fields the provider rejects outright. They are removed rather than
-    /// passed through, because passing them through fails the request.
     pub strip_fields: &'static [&'static str],
-    /// Whether the provider requires `stream: true`.
     pub force_stream: bool,
-    /// Whether the provider requires `store: false`.
     pub force_store_false: bool,
-    /// Whether the provider requires the conversation to arrive as an `input`
-    /// array rather than a bare string.
     pub require_input_array: bool,
 }
 
-/// Everything the program needs to know about one provider.
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
-    /// Which provider this is.
     pub id: ProviderId,
-    /// The name shown to the user.
     pub display_name: &'static str,
-    /// The OAuth issuer.
     pub issuer: String,
-    /// The authorize endpoint, relative to the issuer.
     pub authorize_path: String,
-    /// The token endpoint, relative to the issuer.
     pub token_path: String,
-    /// The device-authorization endpoint, when the provider has one.
     pub device_path: Option<String>,
-    /// The userinfo endpoint, when the provider has one.
     pub userinfo_path: Option<String>,
-    /// The revocation endpoint, when the provider has one.
     pub revocation_path: Option<String>,
-    /// The path the OAuth callback must use.
-    ///
-    /// Sign in with ChatGPT requires `/auth/callback` exactly; only the port
-    /// may vary.
+    /// SIWC requires `/auth/callback` exactly; only the port may vary.
     pub callback_path: &'static str,
-    /// The client id presented when no registration has happened yet.
     pub entry_client_id: String,
-    /// The scopes requested.
     pub scopes: Vec<String>,
-    /// Extra parameters added to the authorize request.
     pub extra_authorize_params: Vec<(String, String)>,
-    /// Parameters added to the authorize request **only** when the provider is
-    /// being registered for the first time.
-    ///
-    /// Sign in with ChatGPT wants the agent name hint on the registration
-    /// request and not on later reauthorizations.
+    /// SIWC sends the agent name hint only during registration.
     pub registration_params: Vec<(String, String)>,
-    /// Extra parameters added to every token request.
     pub extra_token_params: Vec<(String, String)>,
-    /// The base URL inference is sent to.
     pub base_url: String,
-    /// Headers only this provider needs.
     pub extra_headers: Vec<(&'static str, String)>,
-    /// What the provider demands of a request body.
     pub policy: RequestPolicy,
-    /// Whether the provider can complete a device-code grant.
     pub supports_device_flow: bool,
-    /// Whether the provider issues its own client id and returns it in the
-    /// callback.
-    ///
-    /// When it does, the authorization code can only come from the callback:
-    /// a code pasted into the terminal carries no issued client id, so the
-    /// token exchange would present the wrong one.
+    /// Issued-client providers require the full callback: a pasted code lacks
+    /// the client ID needed by the token exchange.
     pub issues_client_id: bool,
-    /// The hosts we are willing to send a user to for device-code
-    /// verification.
     pub trusted_device_hosts: &'static [&'static str],
-    /// How the provider's model catalogue is shaped.
     pub catalogue: CatalogueKind,
-    /// Which inference paths the provider serves natively.
     pub native_paths: NativePaths,
-    /// Native media endpoints, empty until each one is probe-confirmed.
     pub media_paths: &'static [MediaPath],
 }
 
 impl ProviderSpec {
-    /// The revocation endpoint, when the provider has one.
     pub fn revocation_endpoint(&self) -> Option<String> {
         self.revocation_path
             .as_ref()
@@ -220,7 +152,6 @@ impl ProviderSpec {
     }
 }
 
-/// The spec for a provider, with the configuration already applied.
 pub fn spec_for(id: ProviderId, config: &crate::config::Config) -> ProviderSpec {
     match id {
         ProviderId::Xai => xai::spec(config),
@@ -228,19 +159,13 @@ pub fn spec_for(id: ProviderId, config: &crate::config::Config) -> ProviderSpec 
     }
 }
 
-/// Everything needed to talk to one provider: its spec, an OAuth client, and
-/// the manager that keeps its access token fresh.
 pub struct ProviderRuntime {
-    /// What the provider is and how it behaves.
     pub spec: ProviderSpec,
-    /// The OAuth client.
     pub client: crate::auth::OAuthClient,
-    /// The token manager.
     pub tokens: crate::auth::TokenManager,
 }
 
 impl ProviderRuntime {
-    /// Assemble the runtime for one provider.
     pub fn new(
         id: ProviderId,
         config: &crate::config::Config,
@@ -265,7 +190,6 @@ impl ProviderRuntime {
     }
 }
 
-/// The client id in the stored credential, when there is one.
 fn stored_client_id(paths: &crate::paths::Paths, id: ProviderId) -> Option<String> {
     let stored = crate::auth::store::load(&paths.credential_file(id.as_str())).ok()??;
     if stored.client_id.is_empty() {
@@ -275,7 +199,6 @@ fn stored_client_id(paths: &crate::paths::Paths, id: ProviderId) -> Option<Strin
     }
 }
 
-/// Where a provider's credential may be imported from.
 fn import_source(id: ProviderId, paths: &crate::paths::Paths) -> Option<std::path::PathBuf> {
     match id {
         // The official Grok CLI's file is an import source for x.ai.
@@ -284,7 +207,6 @@ fn import_source(id: ProviderId, paths: &crate::paths::Paths) -> Option<std::pat
     }
 }
 
-/// Normalise a provider's model catalogue into the OpenAI list shape.
 ///
 /// The result is `{"object": "list", "data": [{"id": ..., "object": "model"}]}`.
 pub fn normalize_catalogue(kind: CatalogueKind, body: &[u8]) -> Vec<u8> {
@@ -315,9 +237,7 @@ pub fn normalize_catalogue(kind: CatalogueKind, body: &[u8]) -> Vec<u8> {
                         entry.insert("object".to_string(), serde_json::json!("model"));
                         entry.insert("owned_by".to_string(), serde_json::json!("openai"));
 
-                        // The upstream's own capability data is carried over, so
-                        // a client can tell which thinking levels a model
-                        // offers and how large its context is.
+                        // Preserve provider-published capability data.
                         for field in openai::CATALOGUE_FIELDS {
                             if let Some(value) = model.get(*field) {
                                 entry.insert((*field).to_string(), value.clone());
@@ -348,14 +268,8 @@ pub fn normalize_catalogue(kind: CatalogueKind, body: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&output).unwrap_or_else(|_| body.to_vec())
 }
 
-/// Add the alias fields a client may read, beside the upstream's own.
-///
-/// Reasoning metadata is a projection of provider-published effort values,
-/// not a claim that every OpenAI-compatible client understands or displays it.
-/// The canonical top-level object follows the useful subset of the OpenRouter
-/// model metadata shape that Eggpass can source without guessing.
+/// Add client aliases from published metadata; do not infer capabilities.
 fn add_aliases(entry: &mut serde_json::Map<String, Value>) {
-    // The display name, under the OpenRouter spelling.
     let display_name = entry
         .get("display_name")
         .and_then(Value::as_str)
@@ -366,10 +280,7 @@ fn add_aliases(entry: &mut serde_json::Map<String, Value>) {
             .or_insert_with(|| Value::String(name));
     }
 
-    // The context window, under both names.
-    //
-    // ChatGPT publishes it as context_window and x.ai as context_length,
-    // so the merged catalogue gives both providers the same two names for it.
+    // ChatGPT uses `context_window`; x.ai uses `context_length`.
     let context = entry
         .get("context_window")
         .or_else(|| entry.get("context_length"))
@@ -408,9 +319,8 @@ fn add_aliases(entry: &mut serde_json::Map<String, Value>) {
             .or_insert_with(|| Value::String(default.clone()));
     }
 
-    // Replace a scalar/malformed pre-existing field, or preserve a collision
-    // with the fields owned by this projection, under reasoning.provider.
-    // Non-conflicting upstream reasoning properties remain at the same path.
+    // Preserve collisions under `reasoning.provider`; retain other upstream
+    // reasoning properties at their original path.
     let supported_efforts = serde_json::json!(levels.clone());
     let native_reasoning = entry.remove("reasoning");
     let has_collision = match native_reasoning.as_ref() {
@@ -443,9 +353,8 @@ fn add_aliases(entry: &mut serde_json::Map<String, Value>) {
     }
     entry.insert("reasoning".to_string(), Value::Object(reasoning));
 
-    // Keep Eggpass's previous capability alias for existing clients. Never
-    // replace a provider's own capabilities.reasoning or other capability
-    // fields; the canonical discovery fields are the top-level object above.
+    // Preserve Eggpass's existing alias without replacing provider-owned
+    // capability fields.
     let capabilities = entry
         .entry("capabilities".to_string())
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -456,12 +365,8 @@ fn add_aliases(entry: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// The thinking levels a model offers, under either provider's spelling.
-///
-/// ChatGPT publishes them as supported_reasoning_levels, a list of objects;
-/// x.ai publishes them as capabilities.reasoning_effort, a list of strings.
-/// Malformed entries and empty labels are ignored; valid labels, including
-/// future values, are returned in the provider's original order.
+/// Read effort levels from either provider shape; ignore malformed entries
+/// and preserve the provider's order.
 fn effort_levels(entry: &serde_json::Map<String, Value>) -> Vec<String> {
     let levels: Vec<String> = entry
         .get("supported_reasoning_levels")
@@ -494,7 +399,6 @@ fn effort_levels(entry: &serde_json::Map<String, Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The model ids a provider's catalogue advertises.
 pub fn catalogue_ids(kind: CatalogueKind, body: &[u8]) -> Vec<String> {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
@@ -555,9 +459,6 @@ mod tests {
 
     #[test]
     fn the_slug_catalogue_keeps_the_upstreams_capability_data() {
-        // The upstream says which thinking levels a model offers and how large
-        // its context is. A client reads the catalogue to learn that, so it has
-        // to survive the normalisation.
         let body = br#"{"models":[{
             "slug":"gpt-6.1-sol",
             "display_name":"GPT-6.1-Sol",
@@ -581,28 +482,22 @@ mod tests {
         assert_eq!(model["owned_by"], "openai");
         assert_eq!(model["display_name"], "GPT-6.1-Sol");
 
-        // The thinking levels, which are what a client offers the user.
         assert_eq!(model["supported_reasoning_levels"][0]["effort"], "low");
         assert_eq!(model["supported_reasoning_levels"][1]["effort"], "high");
         assert_eq!(model["default_reasoning_level"], "low");
         assert_eq!(model["supports_reasoning_effort_updates"], true);
 
-        // The limits, under both the upstream's name and x.ai's.
         assert_eq!(model["context_window"], 500000);
         assert_eq!(model["context_length"], 500000);
         assert_eq!(model["max_context_window"], 872000);
         assert_eq!(model["input_modalities"][1], "image");
 
-        // The upstream's own instructions are not part of a catalogue a client
-        // can read.
         assert!(model.get("base_instructions").is_none());
         assert!(model.get("model_messages").is_none());
     }
 
     #[test]
     fn the_slug_catalogue_also_answers_the_openrouter_shape() {
-        // Most of the OpenAI-compatible ecosystem reads a model record the
-        // OpenRouter way, so the same facts are offered under those names too.
         let body = br#"{"models":[{
             "slug":"gpt-6.1-sol",
             "display_name":"GPT-6.1 Sol",
@@ -624,21 +519,16 @@ mod tests {
         assert!(model["reasoning"].get("default_enabled").is_none());
         assert!(model["reasoning"].get("mandatory").is_none());
         assert_eq!(model["limit"]["context"], 500000);
-        // The old Eggpass alias remains available for existing clients.
         assert_eq!(model["capabilities"]["reasoning"]["supported"], true);
         assert_eq!(model["capabilities"]["reasoning"]["effort"][0], "low");
         assert_eq!(model["capabilities"]["reasoning"]["effort"][1], "high");
 
-        // The upstream's own spelling is still there beside the alias.
         assert_eq!(model["supported_reasoning_levels"][0]["effort"], "low");
         assert_eq!(model["context_window"], 500000);
     }
 
     #[test]
     fn the_data_catalogue_is_given_the_limit_alias() {
-        // x.ai publishes the context window as `context_length`, and publishes
-        // no thinking levels for this model, so it gets the limit and nothing
-        // else.
         let body = br#"{"data":[{
             "id":"grok-build-0.1",
             "object":"model",
@@ -653,7 +543,6 @@ mod tests {
         assert_eq!(model["limit"]["context"], 256000);
         assert_eq!(model["context_length"], 256000);
 
-        // Nothing is claimed that x.ai does not publish.
         assert!(model.get("capabilities").is_none());
         assert!(model.get("reasoning").is_none());
         assert!(model.get("name").is_none());
@@ -661,8 +550,6 @@ mod tests {
 
     #[test]
     fn the_data_catalogue_keeps_xais_own_capabilities() {
-        // x.ai publishes its thinking levels inside a `capabilities` block of
-        // its own. The alias is added beside them, not over them.
         let body = br#"{"data":[{
             "id":"grok-4.7",
             "object":"model",
@@ -678,12 +565,10 @@ mod tests {
         let value: Value = serde_json::from_slice(&normalized).unwrap();
         let model = &value["data"][0];
 
-        // x.ai's own fields are untouched.
         assert_eq!(model["capabilities"]["reasoning_effort"][0], "low");
         assert_eq!(model["capabilities"]["default_reasoning_effort"], "high");
         assert_eq!(model["default_reasoning_level"], "high");
 
-        // And the canonical reasoning object is answered as well.
         assert_eq!(
             model["reasoning"]["supported_efforts"],
             serde_json::json!(["low", "medium", "high", "xhigh"])
@@ -718,8 +603,7 @@ mod tests {
             serde_json::json!(["future-level", "low"])
         );
         assert!(model["reasoning"].get("default_effort").is_none());
-        // The native field remains byte-for-byte data, including malformed
-        // entries; only the additive alias filters entries it cannot use.
+        // Preserve malformed native values; filter only the additive alias.
         assert_eq!(model["supported_reasoning_levels"][0], Value::Null);
 
         let grok_body = br#"{"data":[{

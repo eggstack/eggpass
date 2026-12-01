@@ -1,6 +1,4 @@
-//! Chat Completions content parts, in the Responses shape.
-//!
-//! This module is the only place a content part's shape is understood.
+//! Centralizes content-part shape mappings between Chat Completions and Responses.
 
 use super::translate::TranslateError;
 use serde_json::{Value, json};
@@ -13,8 +11,7 @@ pub enum Role {
     System,
 }
 
-/// Accept a string or part array so content is not flattened before routing.
-/// Unsupported content shapes return `unsupported_content_part`.
+/// Parse content without flattening its parts; unsupported shapes return `unsupported_content_part`.
 pub fn parse_chat_content(content: Option<&Value>) -> Result<Vec<Value>, TranslateError> {
     let Some(content) = content else {
         return Ok(Vec::new());

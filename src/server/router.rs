@@ -1,31 +1,18 @@
-//! Path routing.
-
 use crate::upstream::normalize_path;
 
-/// A route the server understands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// `POST /v1/chat/completions`
     ChatCompletions,
-    /// `POST /v1/responses`
     Responses,
-    /// `GET /v1/models`
     Models,
-    /// `GET /v1/models/{id}`
     Model(String),
-    /// `GET /v1/last-inference`
     LastInference,
-    /// `GET /v1/usage`
     Usage,
-    /// `POST /v1/eggpool/enroll`
     EggpoolEnrollment,
-    /// `GET /health`
     Health,
-    /// Anything else.
     NotFound,
 }
 
-/// Work out which route a request path names.
 ///
 /// Both `/chat/completions` and `/v1/chat/completions` reach the same place,
 /// because clients disagree about whether the base URL already carries `/v1`.

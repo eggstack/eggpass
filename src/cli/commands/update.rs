@@ -1,21 +1,11 @@
-//! `eggpass update`.
+//! `eggpass update` uses Eggup for self-managed installs and delegates only
+//! verifiably Cargo-managed installs to Cargo.
 //!
-//! Self-managed binaries use Eggup's verified manifest-driven transaction.
-//! Cargo-managed binaries are delegated to Cargo only when their recorded root
-//! and default crates.io source can be proven; the Cargo-owned executable is
-//! never replaced through Eggup.
-//!
-//! The SHA-256 check is an **integrity** check, not an authenticity check: it
-//! proves the download was not corrupted, not that it came from us. The
-//! release manifest is what says which builds exist.
-//!
-//! A running server keeps the old binary until it is restarted. Restarting is
-//! `eggpass restart`, which the user already knows about: an implicit restart
-//! during an update would cut live streams.
+//! SHA-256 verifies integrity, not publisher authenticity.
+//! A running daemon is not restarted, to avoid cutting live streams.
 
 use crate::cli::{CommandError, Context};
 
-/// Update to the latest released version, or to one exact version.
 pub fn update(context: &Context, version: Option<String>, check: bool) -> Result<(), CommandError> {
     let plan = crate::update::update(&context.config.update, version.as_deref(), check)
         .map_err(|err| CommandError::new(err.to_string()))?;
@@ -47,8 +37,6 @@ pub fn update(context: &Context, version: Option<String>, check: bool) -> Result
         crate::update::Provenance::Unprovable { .. } => {}
     }
 
-    // The daemon is deliberately not restarted: a restart cuts live streams,
-    // and the user asked for an update, not an outage.
     let running = crate::daemon::state(
         &context.paths.pid_file(),
         &context.config.host,

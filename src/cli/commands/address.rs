@@ -1,48 +1,27 @@
-//! The machinery behind `eggpass port` and `eggpass host`.
+//! Shared path for `eggpass port` and `eggpass host` changes.
 //!
-//! Both commands do the same thing with a different value, so the rules live
-//! here and the two commands are thin wrappers:
-//!
-//! 1. **Validate first.** An invalid value is refused before anything is
-//!    written or stopped.
-//! 2. **Restart only if it would change something.** The comparison is
-//!    against the address the daemon is *actually serving*, read from the pid
-//!    file, not against the config file. Asking for the port that is already
-//!    being served does not bounce live connections.
-//! 3. **Check the new address is usable before restarting.** A taken port
-//!    prints `port <port> is taken` and changes nothing at all, so the user
-//!    can immediately try another port.
-//! 4. **Apply, and be able to undo.** Stop, write the config, start, wait for
-//!    `/health`. If the start fails, the previous config is restored and the
-//!    daemon comes back up on the old address.
+//! Validate and check bindability before stopping the daemon. Compare with its
+//! live address to avoid needless restarts; restore the old config and daemon
+//! if startup fails.
 
 use std::net::TcpListener;
 
 use crate::cli::{CommandError, Context};
 use crate::config::Config;
 
-/// Which part of the address a command is changing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Address {
-    /// The listen port.
     Port(u16),
-    /// The bind address.
     Host(String),
 }
 
-/// What the daemon is serving right now.
 #[derive(Debug, Clone)]
 pub struct Live {
-    /// Whether the daemon is running.
     pub running: bool,
-    /// The address it bound.
     pub host: String,
-    /// The port it is serving.
     pub port: u16,
 }
 
-/// The address the daemon is serving, or the configured one when it is not
-/// running.
 pub fn live_address(context: &Context) -> Live {
     match crate::daemon::state(
         &context.paths.pid_file(),
@@ -62,27 +41,23 @@ pub fn live_address(context: &Context) -> Live {
     }
 }
 
-/// Apply an address change.
 pub fn apply(context: &Context, address: Address) -> Result<(), CommandError> {
     let live = live_address(context);
 
-    // What the daemon is serving, for the comparison.
     let (live_host, live_port) = (live.host.clone(), live.port);
 
-    // What the new address will be.
     let (new_host, new_port) = match &address {
         Address::Port(port) => (live_host.clone(), *port),
         Address::Host(host) => (host.clone(), live_port),
     };
 
-    // 2. Only restart when the value actually differs from what is served.
     let changes_serving = match &address {
         Address::Port(port) => *port != live_port,
         Address::Host(host) => host != &live_host,
     };
 
-    // The config is always brought in line with the request, so that a later
-    // restart does not undo it.
+    // Keep config in sync even when the daemon is stopped, so later starts
+    // use the requested address.
     let config_differs = match &address {
         Address::Port(port) => *port != context.config.port,
         Address::Host(host) => host != &context.config.host,
@@ -99,7 +74,7 @@ pub fn apply(context: &Context, address: Address) -> Result<(), CommandError> {
         return Ok(());
     }
 
-    // 3. Check the new address is usable, before anything is stopped.
+    // Check bindability before stopping, so a taken port leaves the daemon running.
     if let Some(reason) = unusable(&new_host, new_port) {
         match &address {
             Address::Port(port) => {
@@ -114,7 +89,6 @@ pub fn apply(context: &Context, address: Address) -> Result<(), CommandError> {
     }
 
     if !live.running {
-        // Nothing to restart: the change takes effect at the next start.
         write_config(context, &address)?;
         println!(
             "{} set to {} — it takes effect at the next start.",
@@ -124,7 +98,6 @@ pub fn apply(context: &Context, address: Address) -> Result<(), CommandError> {
         return Ok(());
     }
 
-    // 4. Apply, with a way back.
     let previous_config = std::fs::read_to_string(context.paths.config_file()).ok();
 
     println!(
@@ -150,8 +123,8 @@ pub fn apply(context: &Context, address: Address) -> Result<(), CommandError> {
             Ok(())
         }
         Err(err) => {
-            // The change failed: put everything back and bring the old
-            // address up again.
+            // If the change fails, restore the old config and restart the daemon on its
+            // previous address.
             let restored = restore(context, previous_config);
             match restored {
                 Ok(()) => {
@@ -167,7 +140,6 @@ pub fn apply(context: &Context, address: Address) -> Result<(), CommandError> {
     }
 }
 
-/// Write the new value into the configuration file.
 fn write_config(context: &Context, address: &Address) -> Result<(), CommandError> {
     let result = match address {
         Address::Port(port) => crate::config::set_port(context.paths.config_file(), *port),
@@ -176,7 +148,6 @@ fn write_config(context: &Context, address: &Address) -> Result<(), CommandError
     result.map_err(|err| CommandError::new(format!("could not update the config file: {err}")))
 }
 
-/// Put the old configuration file back.
 fn restore(context: &Context, previous: Option<String>) -> Result<(), CommandError> {
     if let Some(text) = previous {
         std::fs::write(context.paths.config_file(), text).map_err(|err| {
@@ -184,7 +155,6 @@ fn restore(context: &Context, previous: Option<String>) -> Result<(), CommandErr
         })?;
     }
 
-    // Bring the daemon back up on the old address.
     if let Ok(config) = Config::load(context.paths.config_file()) {
         let restored = Context {
             paths: context.paths.clone(),
@@ -196,7 +166,6 @@ fn restore(context: &Context, previous: Option<String>) -> Result<(), CommandErr
     Ok(())
 }
 
-/// Start the daemon with the configuration as it now stands.
 fn start(context: &Context) -> Result<(), CommandError> {
     let config = Config::load(context.paths.config_file())
         .map_err(|err| CommandError::new(format!("could not read the config file: {err}")))?;
@@ -208,15 +177,11 @@ fn start(context: &Context) -> Result<(), CommandError> {
     crate::cli::commands::run::run(&refreshed, false)
 }
 
-/// Why the new address cannot be used, if it cannot.
-///
-/// The check is a bind: the same thing the server will do.
 fn unusable(host: &str, port: u16) -> Option<String> {
     match TcpListener::bind((host, port)) {
         Ok(listener) => {
-            // The probe socket is closed here, so there is a small window
-            // before the server binds. It is the best that can be done
-            // without holding the socket open.
+            // The probe socket closes before the server binds, leaving a small race;
+            // holding it open would be required to eliminate it.
             drop(listener);
             None
         }
@@ -227,7 +192,6 @@ fn unusable(host: &str, port: u16) -> Option<String> {
     }
 }
 
-/// The name of the setting being changed.
 fn label(address: &Address) -> &'static str {
     match address {
         Address::Port(_) => "port",
@@ -235,7 +199,6 @@ fn label(address: &Address) -> &'static str {
     }
 }
 
-/// A human-readable description of the requested value.
 fn describe(address: &Address) -> String {
     match address {
         Address::Port(port) => format!("port {port}"),
@@ -243,7 +206,6 @@ fn describe(address: &Address) -> String {
     }
 }
 
-/// The base URL the server answers on.
 fn base_url(host: &str, port: u16) -> String {
     format!("http://{}:{port}", crate::daemon::probe_host(host))
 }

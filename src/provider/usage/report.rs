@@ -7,7 +7,6 @@ use crate::config::{Timeouts, Upstream};
 use crate::provider::usage::{ProviderUsage, UsageReport, xai};
 use crate::provider::{ProviderId, usage::codex_app_server::CodexCollection};
 
-/// One provider's answer, with the provider it belongs to.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct ProviderEntry {
     pub provider: ProviderId,
@@ -19,20 +18,18 @@ pub(crate) struct ProviderEntry {
     pub last_inference: Option<u16>,
 }
 
-/// The machine-readable form shared with eggpass usage --json.
 #[derive(Serialize)]
 pub(crate) struct UsageReportJson<'a> {
     pub providers: &'a [ProviderEntry],
 }
 
-/// A provider collection plus whether a retry is warranted.
 #[derive(Debug, Clone)]
 pub(crate) struct CollectedEntry {
     pub entry: ProviderEntry,
     pub timed_out: bool,
 }
 
-/// Providers which are enabled in the effective configuration, in display order.
+/// Keep enabled providers in display order.
 pub(crate) fn enabled_provider_ids(config: &crate::config::Config) -> Vec<ProviderId> {
     ProviderId::all()
         .into_iter()
@@ -56,7 +53,6 @@ pub(crate) fn codex_outcome(
     })
 }
 
-/// Collect one provider using the existing shared token manager.
 pub(crate) fn collect_entry(
     provider: ProviderId,
     xai_upstream: Upstream,
@@ -110,7 +106,7 @@ pub(crate) fn collect_entry(
     }
 }
 
-/// Apply a fresh daemon inference snapshot without changing the cached report.
+/// Add a fresh inference snapshot without mutating the cached report.
 pub(crate) fn attach_inferences(
     entries: &[ProviderEntry],
     inferences: &std::collections::BTreeMap<ProviderId, u16>,
@@ -125,8 +121,8 @@ pub(crate) fn attach_inferences(
         .collect()
 }
 
-/// Keep an API-triggered xAI attempt bounded even when inference requests have long timeouts.
-/// The configured timeout remains in force for inference and for the interactive CLI.
+/// Cap API-triggered xAI usage requests; inference and interactive CLI keep
+/// the configured timeouts.
 pub(crate) fn bounded_timeouts(timeouts: Timeouts) -> Timeouts {
     const MAX_USAGE_REQUEST: u64 = 15;
     const MAX_CONNECT: u64 = 5;

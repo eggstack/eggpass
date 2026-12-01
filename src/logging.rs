@@ -1,11 +1,5 @@
-//! Logging to the log file and to stderr.
-//!
-//! Two rules govern this module:
-//!
-//! 1. Nothing is ever logged that is not explicitly asked for — token values
-//!    never reach the log in the first place.
-//! 2. As a second line of defence, [`redact`] scrubs anything that *looks* like
-//!    a credential out of every message before it is written.
+//! Logging to the file and stderr. Callers do not log token values, and
+//! [`redact`] scrubs credential-shaped text from every message before writing.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -15,7 +9,6 @@ use std::sync::{Mutex, OnceLock};
 use crate::config::LogLevel;
 use crate::timeutil;
 
-/// Log severity, ordered from least to most verbose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Error,
@@ -25,7 +18,6 @@ pub enum Level {
 }
 
 impl Level {
-    /// The label written into the log file.
     fn label(self) -> &'static str {
         match self {
             Level::Error => "ERROR",
@@ -77,7 +69,6 @@ pub fn init(path: Option<&Path>, level: LogLevel, verbose: bool, stderr: bool) {
     });
 }
 
-/// Write a message at the given level.
 pub fn log(level: Level, message: &str) {
     let Some(logger) = LOGGER.get() else {
         return;
@@ -106,22 +97,18 @@ pub fn log(level: Level, message: &str) {
     }
 }
 
-/// Log an error.
 pub fn error(message: &str) {
     log(Level::Error, message);
 }
 
-/// Log a warning.
 pub fn warn(message: &str) {
     log(Level::Warn, message);
 }
 
-/// Log an informational message.
 pub fn info(message: &str) {
     log(Level::Info, message);
 }
 
-/// Log a debug message.
 pub fn debug(message: &str) {
     log(Level::Debug, message);
 }
@@ -135,7 +122,6 @@ pub fn redact(message: &str) -> String {
     let mut rest = message;
 
     while !rest.is_empty() {
-        // `Bearer <token>`
         if let Some(position) = find_ci(rest, "bearer ") {
             out.push_str(&rest[..position]);
             out.push_str("Bearer <redacted>");
@@ -147,7 +133,6 @@ pub fn redact(message: &str) -> String {
             continue;
         }
 
-        // `access_token=…` and friends.
         if let Some((position, key_len)) = find_credential_key(rest) {
             out.push_str(&rest[..position]);
             out.push_str(&rest[position..position + key_len]);
@@ -160,7 +145,6 @@ pub fn redact(message: &str) -> String {
             continue;
         }
 
-        // Bare JWTs.
         if let Some(position) = find_jwt(rest) {
             out.push_str(&rest[..position]);
             out.push_str("<redacted-jwt>");
@@ -175,14 +159,12 @@ pub fn redact(message: &str) -> String {
     out
 }
 
-/// Find `needle` in `haystack`, ignoring ASCII case.
 fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
     let haystack = haystack.to_ascii_lowercase();
     let needle = needle.to_ascii_lowercase();
     haystack.find(&needle)
 }
 
-/// Credential-bearing parameter names we scrub.
 const CREDENTIAL_KEYS: &[&str] = &[
     "access_token",
     "refresh_token",
@@ -198,7 +180,6 @@ const CREDENTIAL_KEYS: &[&str] = &[
     "key",
 ];
 
-/// Find the start of a credential-bearing `key=` pair.
 fn find_credential_key(text: &str) -> Option<(usize, usize)> {
     let lowered = text.to_ascii_lowercase();
     for key in CREDENTIAL_KEYS {
@@ -219,8 +200,7 @@ fn find_credential_key(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Whether a credential name starts a parameter rather than ending another
-/// word — `key=` yes, `monkey=` no.
+/// Distinguish a `key=` parameter from a word ending in `key`, such as `monkey=`.
 fn is_parameter_start(text: &str, start: usize) -> bool {
     match text[..start].chars().next_back() {
         None => true,
@@ -231,14 +211,11 @@ fn is_parameter_start(text: &str, start: usize) -> bool {
     }
 }
 
-/// Find the start of a JWT (`eyJ...`.`...`.`...`).
 fn find_jwt(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut index = 0usize;
     while index + 3 <= bytes.len() {
-        // The comparison is on bytes, not on a slice of the string: a byte
-        // index is not always a character boundary, and a message carrying an
-        // em dash or any other multi-byte character must not panic here.
+        // Compare bytes directly; slicing UTF-8 at a non-character boundary panics.
         if bytes[index..index + 3] == *b"eyJ" {
             return Some(index);
         }
@@ -247,7 +224,6 @@ fn find_jwt(text: &str) -> Option<usize> {
     None
 }
 
-/// The length of the JWT starting at `position`.
 fn jwt_len(text: &str, position: usize) -> usize {
     let bytes = text.as_bytes();
     let mut dots = 0usize;
@@ -267,7 +243,6 @@ fn jwt_len(text: &str, position: usize) -> usize {
         }
         index += 1;
     }
-    // Trim a trailing dot.
     while index > position && bytes[index - 1] == b'.' {
         index -= 1;
     }
@@ -328,7 +303,6 @@ mod tests {
         let text = "unavailable — the provider answered HTTP 404 — ok";
         assert_eq!(redact(text), text);
 
-        // A multi-byte character immediately before a JWT still scrubs it.
         let text = "— eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefg";
         let out = redact(text);
         assert!(!out.contains("eyJhbGciOiJIUzI1NiJ9"), "{out}");

@@ -1,5 +1,3 @@
-//! `eggpass status`.
-
 use crate::auth::store;
 use crate::cli::Context;
 use crate::daemon::{self, DaemonState};
@@ -7,9 +5,7 @@ use crate::provider::ProviderId;
 use crate::timeutil;
 use crate::upstream::Method;
 
-/// Report the account state and the daemon state.
-///
-/// Both sections are always printed, so the output is stable enough to grep.
+/// Keep both sections in the output so status stays easy to grep.
 pub fn status(context: &Context) -> Result<(), crate::cli::CommandError> {
     print_accounts(context);
     println!();
@@ -17,7 +13,6 @@ pub fn status(context: &Context) -> Result<(), crate::cli::CommandError> {
     Ok(())
 }
 
-/// Print the account section, one entry per provider.
 fn print_accounts(context: &Context) {
     println!("Accounts:");
 
@@ -76,7 +71,6 @@ fn print_accounts(context: &Context) {
     }
 }
 
-/// Print the server section.
 fn print_server(context: &Context) {
     let state = daemon::state(
         &context.paths.pid_file(),
@@ -124,10 +118,7 @@ fn print_server(context: &Context) {
     }
 }
 
-/// How the endpoint is protected.
-///
-/// The keys `eggpass` issued are counted; the one in the configuration file
-/// is mentioned separately, because it is not one of them.
+/// Report issued keys separately from a key set in the config file.
 fn auth_summary(context: &Context) -> String {
     let issued = crate::keys::KeyStore::open(context.paths.key_store_file())
         .map(|store| store.len())
@@ -142,10 +133,7 @@ fn auth_summary(context: &Context) -> String {
     }
 }
 
-/// Count the models the upstreams offer.
-///
-/// This needs the network and a valid token, so it is best-effort: a failure
-/// must not break `status`.
+/// Network or token failures are best-effort and do not fail status.
 fn model_count(context: &Context) -> String {
     let mut total = 0usize;
     let mut counted = false;

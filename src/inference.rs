@@ -1,13 +1,11 @@
-//! Per-provider status of the most recent inference, kept only in daemon memory.
-//! Used by `eggpass usage` when a provider exposes no quota. Records the
-//! client-facing HTTP status, including local `401` and `502` failures.
+//! Per-provider inference status stays in daemon memory for `eggpass usage`
+//! when a provider exposes no quota; local `401` and `502` results are included.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::provider::ProviderId;
 
-/// The status of the last inference to each provider.
 #[derive(Debug, Default)]
 pub struct InferenceState {
     state: Mutex<BTreeMap<ProviderId, u16>>,
@@ -18,7 +16,6 @@ impl InferenceState {
         InferenceState::default()
     }
 
-    /// Record the status the last inference to a provider was answered with.
     pub fn record(&self, provider: ProviderId, status: u16) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -26,7 +23,6 @@ impl InferenceState {
         state.insert(provider, status);
     }
 
-    /// The status of the last inference to every provider that has had one.
     pub fn snapshot(&self) -> BTreeMap<ProviderId, u16> {
         self.state
             .lock()
@@ -35,9 +31,7 @@ impl InferenceState {
     }
 }
 
-/// How a status reads as the outcome of an inference.
-///
-/// A 2xx is a success; anything else is a failure, and the status says which.
+/// A 2xx maps to `succeeded`; other statuses map to `failed` with their code.
 pub fn outcome_text(status: u16) -> String {
     if (200..300).contains(&status) {
         "succeeded".to_string()

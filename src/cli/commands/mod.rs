@@ -1,5 +1,3 @@
-//! The individual commands.
-
 pub mod address;
 pub mod edit;
 pub mod eggpool;

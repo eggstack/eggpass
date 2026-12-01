@@ -1,13 +1,5 @@
-//! A minimal HTTP/1.1 server.
-//!
-//! `eggpass` used `tiny_http`, but its response writer wraps the socket in a
-//! one-kilobyte `BufWriter` that is only flushed when the response ends. That
-//! is fine for ordinary responses and fatal for server-sent events: a
-//! streaming client would receive the tokens in one-kilobyte bursts, and the
-//! first token would be withheld until a kilobyte had accumulated.
-//!
-//! So the server is here: about three hundred lines, no dependency, and — the
-//! point of the exercise — a flush after every chunk.
+//! The former `tiny_http` writer buffered responses in a 1 KB `BufWriter`, withholding
+//! SSE tokens until a kilobyte accumulated.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -61,18 +53,13 @@ const MIN_TIMEOUT: Duration = Duration::from_millis(1);
 /// How many connections may be handled at once.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
-/// A parsed request.
 #[derive(Debug, Clone)]
 pub struct Request {
-    /// The HTTP method.
     pub method: String,
-    /// The request target, including any query string.
     pub target: String,
-    /// The HTTP version the client used.
     pub version: String,
     /// The request headers, in the order they were sent.
     pub headers: Vec<(String, String)>,
-    /// The request body.
     pub body: Vec<u8>,
 }
 
@@ -85,7 +72,6 @@ impl Request {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The path, without the query string.
     pub fn path(&self) -> &str {
         match self.target.split_once('?') {
             Some((path, _)) => path,
@@ -93,7 +79,6 @@ impl Request {
         }
     }
 
-    /// The query string, without the `?`.
     pub fn query(&self) -> &str {
         match self.target.split_once('?') {
             Some((_, query)) => query,
@@ -102,26 +87,18 @@ impl Request {
     }
 }
 
-/// The body of a response.
 pub enum Body {
-    /// A complete body, sent with a `Content-Length`.
     Bytes(Vec<u8>),
-    /// A body that arrives over time, sent with chunked transfer encoding.
     Stream(Box<dyn Read + Send + 'static>),
 }
 
-/// A response to send back.
 pub struct Response {
-    /// The HTTP status code.
     pub status: u16,
-    /// The response headers.
     pub headers: Vec<(String, String)>,
-    /// The body.
     pub body: Body,
 }
 
 impl Response {
-    /// A response with a complete body.
     pub fn bytes(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Response {
         Response {
             status,
@@ -130,7 +107,6 @@ impl Response {
         }
     }
 
-    /// A response whose body arrives over time.
     pub fn stream(
         status: u16,
         headers: Vec<(String, String)>,
@@ -143,7 +119,6 @@ impl Response {
         }
     }
 
-    /// A JSON response.
     pub fn json(status: u16, body: impl Into<String>) -> Response {
         Response::bytes(
             status,
@@ -165,10 +140,8 @@ pub enum GateDecision {
 /// A hook that may refuse a request from its head, before the body is read.
 pub type Gate = Arc<dyn Fn(&Request) -> GateDecision + Send + Sync + 'static>;
 
-/// The function that turns a request into a response.
 pub type Handler = Arc<dyn Fn(Request) -> Response + Send + Sync + 'static>;
 
-/// The HTTP server.
 pub struct HttpServer {
     listener: TcpListener,
     /// The number of connections currently being handled.
@@ -176,22 +149,15 @@ pub struct HttpServer {
     /// The count is decremented only after the response body has been written,
     /// so a streaming answer still counts as in flight while it is going out.
     active: Arc<AtomicUsize>,
-    /// The largest number of simultaneous connections.
     max_connections: usize,
-    /// The largest request body, including inline media.
     max_body_bytes: usize,
-    /// How long a kept-alive connection may sit idle.
     idle_timeout: Duration,
-    /// How long a single write may stall.
     write_timeout: Duration,
-    /// How long the whole request head may take, from its first byte.
     head_timeout: Duration,
-    /// How long a body read may make no progress.
     body_stall_timeout: Duration,
 }
 
 impl HttpServer {
-    /// Bind to an address.
     pub fn bind(address: &str) -> std::io::Result<HttpServer> {
         let listener = TcpListener::bind(address)?;
         Ok(HttpServer {
@@ -206,7 +172,6 @@ impl HttpServer {
         })
     }
 
-    /// Set the limits the server works within.
     pub fn with_limits(
         mut self,
         max_connections: usize,
@@ -219,45 +184,36 @@ impl HttpServer {
         self
     }
 
-    /// Set the body cap without permitting a low or unbounded value.
+    /// Set a bounded request-body cap.
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> HttpServer {
         self.max_body_bytes = max_body_bytes.clamp(MIN_BODY_LIMIT_BYTES, MAX_BODY_CEILING_BYTES);
         self
     }
 
-    /// Set how long a request head and a stalled body may take.
-    ///
-    /// The head budget is absolute, measured from the head's first byte; the
-    /// body budget is a no-progress budget that resets on every read, so a
-    /// slow but steady upload still finishes.
+    /// Set an absolute head deadline and a body no-progress budget.
+    /// The latter resets on every read so slow, steady uploads can finish.
     pub fn with_request_timeouts(mut self, head: Duration, body_stall: Duration) -> HttpServer {
         self.head_timeout = head.max(MIN_TIMEOUT);
         self.body_stall_timeout = body_stall.max(MIN_TIMEOUT);
         self
     }
 
-    /// The address the server listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
-    /// Accept connections until the shutdown flag is set.
-    ///
-    /// Each connection is handled on its own thread. When the server is asked
-    /// to stop, the in-flight connections are given the grace window to
-    /// finish before this returns.
+    /// Accept connections until shutdown; give in-flight connections the grace window to finish.
     pub fn serve(self: Arc<Self>, shutdown: Arc<AtomicBool>, gate: Gate, handler: Handler) {
         let address = self.local_addr().ok();
 
-        // A watcher that wakes the accept loop up when the server is asked to
-        // stop, so a shutdown does not have to wait for the next connection.
+        // Wake `accept` on shutdown instead of waiting for another connection.
         if let Some(address) = address {
             let flag = Arc::clone(&shutdown);
             std::thread::spawn(move || {
                 while !flag.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                // Connecting once is enough to wake `accept` up.
+                // A single connection wakes `accept`.
                 let _ = TcpStream::connect(address);
             });
         }
@@ -270,8 +226,7 @@ impl HttpServer {
                 continue;
             };
 
-            // The cap keeps the thread count bounded. A connection over the
-            // limit is refused rather than queued.
+            // Refuse over-limit connections instead of queueing unbounded threads.
             if self.active.load(Ordering::SeqCst) >= self.max_connections {
                 let _ = refuse(stream);
                 continue;
@@ -290,14 +245,12 @@ impl HttpServer {
             };
             std::thread::spawn(move || {
                 let _ = handle_connection(stream, gate, handler, limits);
-                // The count drops only now: the response body has been
-                // written, so a stream that was cut short by a shutdown was
-                // still counted as in flight.
+                // Count a request until its response body is written, including streams.
                 active.fetch_sub(1, Ordering::SeqCst);
             });
         }
 
-        // Let the in-flight connections finish, but not forever.
+        // Wait for in-flight connections only through the bounded grace period.
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while self.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -305,7 +258,6 @@ impl HttpServer {
     }
 }
 
-/// Refuse a connection that is over the limit.
 fn refuse(mut stream: TcpStream) -> std::io::Result<()> {
     let body = r#"{"error":{"message":"too many connections","type":"server_error","code":null}}"#;
     let response = format!(
@@ -323,29 +275,22 @@ fn refuse(mut stream: TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The limits one connection is served within.
 #[derive(Debug, Clone, Copy)]
 struct ConnectionLimits {
-    /// The largest body accepted.
     max_body_bytes: usize,
-    /// How long a kept-alive connection may sit idle before its first byte.
     idle_timeout: Duration,
-    /// How long a single write may stall.
     write_timeout: Duration,
-    /// How long the whole head may take, measured from its first byte.
     head_timeout: Duration,
-    /// How long a body read may make no progress.
     body_stall_timeout: Duration,
 }
 
-/// Handle one connection, serving requests until it is closed.
 fn handle_connection(
     stream: TcpStream,
     gate: Gate,
     handler: Handler,
     limits: ConnectionLimits,
 ) -> std::io::Result<()> {
-    // Small responses should go out immediately.
+    // Flush small responses immediately.
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
 
@@ -353,9 +298,8 @@ fn handle_connection(
     let mut writer = stream;
 
     loop {
-        // The reader arms its own budget before every read: `SO_RCVTIMEO`
-        // belongs to the socket, and the writer is a dup of it, so a value set
-        // here would be overwritten by the next body read anyway.
+        // `SO_RCVTIMEO` is socket-wide because the writer is a dup; set each read's budget
+        // immediately before reading so deadlines do not overwrite each other.
         let request = match read_request(&mut reader, &mut writer, gate.as_ref(), &limits) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
@@ -373,7 +317,6 @@ fn handle_connection(
     }
 }
 
-/// Whether an error is the idle timeout firing.
 fn is_idle_timeout(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -381,20 +324,12 @@ fn is_idle_timeout(err: &std::io::Error) -> bool {
     )
 }
 
-/// A buffered reader over a socket.
-///
-/// The buffer is kept between reads so that the bytes of a request body that
-/// arrived in the same packet as the request head are not lost.
+/// Buffers socket reads so body bytes received with the request head are preserved.
 struct SocketReader {
     stream: TcpStream,
     buffer: Vec<u8>,
     position: usize,
-    /// The read timeout applied before each read from the socket.
-    ///
-    /// `SO_RCVTIMEO` belongs to the socket rather than to this handle, and the
-    /// writer is a dup of the same socket. Arming it immediately before every
-    /// read is what keeps a head budget, a body stall budget, and the idle
-    /// timeout from overwriting each other.
+    /// Per-read socket timeout; `SO_RCVTIMEO` is shared with the duplicated writer.
     read_timeout: Duration,
 }
 
@@ -408,12 +343,10 @@ impl SocketReader {
         }
     }
 
-    /// Use this budget for the next read.
     fn arm(&mut self, read_timeout: Duration) {
         self.read_timeout = read_timeout;
     }
 
-    /// Read more bytes into the buffer. Returns the number of new bytes.
     fn fill(&mut self) -> std::io::Result<usize> {
         self.stream.set_read_timeout(Some(self.read_timeout))?;
         let mut chunk = [0u8; 8192];
@@ -424,7 +357,6 @@ impl SocketReader {
         Ok(count)
     }
 
-    /// The bytes that have been read but not yet consumed.
     fn pending(&self) -> &[u8] {
         &self.buffer[self.position..]
     }
@@ -473,11 +405,8 @@ impl SocketReader {
     }
 }
 
-/// Why reading a chunked line failed.
 enum LineError {
-    /// The connection ended, or the read failed.
     Io(std::io::Error),
-    /// The line would exceed [`MAX_LINE_BYTES`].
     TooLong,
 }
 
@@ -509,13 +438,9 @@ impl Read for SocketReader {
     }
 }
 
-/// An error raised while reading a request body.
 enum BodyError {
-    /// The connection ended or the framing was malformed.
     Io(std::io::Error),
-    /// The body is larger than the configured cap.
     TooLarge,
-    /// A chunked line exceeded [`MAX_LINE_BYTES`].
     Malformed,
 }
 
@@ -571,7 +496,6 @@ fn read_request(
     }
 }
 
-/// Parse a request head into a request with no body.
 fn parse_head(head: &[u8]) -> Request {
     let text = String::from_utf8_lossy(head).to_string();
     let mut lines = text.split("\r\n");
@@ -608,7 +532,6 @@ fn expects_continue(headers: &[(String, String)]) -> bool {
     })
 }
 
-/// The `400` body for a chunked line that exceeds [`MAX_LINE_BYTES`].
 fn malformed_body() -> Response {
     Response::json(
         400,
@@ -616,7 +539,6 @@ fn malformed_body() -> Response {
     )
 }
 
-/// The `413` body for a request that is too large.
 fn payload_too_large(limit: usize) -> Response {
     let mib = limit / (1024 * 1024);
     Response::json(
@@ -655,9 +577,8 @@ fn read_head(
             ));
         }
 
-        // The budget starts at the head's first byte. An idle keep-alive
-        // connection is still governed by the idle timeout, so a long-lived
-        // connection is not closed merely for sitting still.
+        // After the first byte use the absolute head deadline; idle connections remain
+        // governed by the idle timeout.
         if deadline.is_none() && !reader.pending().is_empty() {
             deadline = Some(Instant::now() + limits.head_timeout);
         }
@@ -688,7 +609,6 @@ fn read_head(
     }
 }
 
-/// Find a byte sequence inside another.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -698,14 +618,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// How a request body is framed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Framing {
-    /// The head announced no body.
     None,
-    /// A body of exactly this many bytes.
     Length(usize),
-    /// A chunked body.
     Chunked,
 }
 
@@ -838,7 +754,6 @@ fn read_exact_incremental(reader: &mut SocketReader, length: usize) -> Result<Ve
     Ok(bytes)
 }
 
-/// Read and throw away exactly `length` bytes.
 fn discard(reader: &mut SocketReader, length: usize) -> std::io::Result<()> {
     let mut buffer = [0u8; 8192];
     let mut remaining = length;
@@ -850,7 +765,6 @@ fn discard(reader: &mut SocketReader, length: usize) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Read a chunked request body.
 fn read_chunked_body(
     reader: &mut SocketReader,
     keep: bool,
@@ -865,9 +779,8 @@ fn read_chunked_body(
             .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "malformed chunk size"))?;
 
         if size == 0 {
-            // Consume the trailer section. A client that closes after the
-            // last chunk used to end it; keep that. An overlong line is not
-            // a close.
+            // Accept connection close after the last chunk as ending trailers;
+            // an overlong trailer line is malformed, not a close.
             loop {
                 match read_chunk_line(reader) {
                     Ok(trailer) if trailer.trim().is_empty() => break,
@@ -901,12 +814,10 @@ fn read_chunked_body(
             discard(reader, size)?;
         }
 
-        // The CRLF that closes the chunk.
         read_chunk_line(reader)?;
     }
 }
 
-/// Read one chunked line, mapping an overlong line to [`BodyError::Malformed`].
 fn read_chunk_line(reader: &mut SocketReader) -> Result<String, BodyError> {
     match reader.read_line() {
         Ok(line) => Ok(line),
@@ -915,7 +826,6 @@ fn read_chunk_line(reader: &mut SocketReader) -> Result<String, BodyError> {
     }
 }
 
-/// Whether the connection should be kept open after this request.
 fn wants_keep_alive(request: &Request) -> bool {
     let connection = request.header("connection").unwrap_or_default();
     if connection.eq_ignore_ascii_case("close") {
@@ -927,7 +837,6 @@ fn wants_keep_alive(request: &Request) -> bool {
     true
 }
 
-/// Write a response.
 fn write_response(
     writer: &mut TcpStream,
     response: Response,
@@ -987,7 +896,6 @@ fn write_response(
     Ok(())
 }
 
-/// The reason phrase for a status code.
 pub fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1010,7 +918,6 @@ pub fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-/// The current time in the HTTP date format.
 fn http_date() -> String {
     // RFC 7231 dates are always in GMT.
     let now = crate::timeutil::now_unix();
@@ -1070,7 +977,6 @@ mod tests {
         assert!(body.contains("body_too_large"), "{body}");
     }
 
-    /// Limits for a unit test that only cares about one of them.
     fn test_limits(max_body_bytes: usize) -> ConnectionLimits {
         ConnectionLimits {
             max_body_bytes,
@@ -1097,7 +1003,6 @@ mod tests {
         assert!(matches!(error, BodyError::TooLarge));
     }
 
-    /// The framing decision for a head written as name/value pairs.
     fn framing_of(headers: &[(&str, &str)]) -> Result<Framing, BodyError> {
         let headers: Vec<(String, String)> = headers
             .iter()
@@ -1203,7 +1108,6 @@ mod integration_tests {
         )
     }
 
-    /// Start a server with an explicit gate.
     fn start_with_gate(gate: Gate, handler: Handler) -> u16 {
         let server = Arc::new(HttpServer::bind("127.0.0.1:0").unwrap());
         let port = server.local_addr().unwrap().port();
@@ -1216,9 +1120,7 @@ mod integration_tests {
 
     #[test]
     fn a_gate_sees_the_head_before_the_body() {
-        // A gate that refuses everything: the handler must never run, the
-        // body must never be read, and the client must not be told to
-        // continue.
+        // A refusal must precede handler execution, body reads, and `100 Continue`.
         let gate =
             Arc::new(|_: &Request| GateDecision::Refuse(Response::json(401, r#"{"error":"no"}"#)));
         let handler = Arc::new(|_: Request| -> Response { panic!("the handler must not run") });
@@ -1250,8 +1152,7 @@ mod integration_tests {
         let handler = Arc::new(|_: Request| -> Response { panic!("the handler must not run") });
         let port = start_with_gate(gate, handler);
 
-        // Larger than one read, so the drain path is exercised: closing with
-        // the body unread sends a reset that can discard the response.
+        // Drain beyond one read; closing with unread body bytes can reset and discard the response.
         let body = "x".repeat(64 * 1024);
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
@@ -1272,12 +1173,7 @@ mod integration_tests {
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
     }
 
-    /// A head whose framing is refused answers one `400` and closes.
-    ///
-    /// The gate proceeds and the handler panics, so a `400` here can only come
-    /// from the framing decision. The request is followed by a complete second
-    /// request in the same write: the failure this guards against is the first
-    /// body's bytes being parsed as the next request line.
+    /// Reject ambiguous framing and close before body bytes can be parsed as a next request.
     fn assert_framing_refused(head: &str) {
         let gate = Arc::new(|_: &Request| GateDecision::Proceed { keep_body: true });
         let handler = Arc::new(|_: Request| -> Response {
@@ -1294,8 +1190,6 @@ mod integration_tests {
         );
         stream.write_all(request.as_bytes()).unwrap();
 
-        // Reading to `Ok(0)` is the close: a read that timed out instead would
-        // return an error here, and a second response would break the count.
         let mut response = String::new();
         stream
             .read_to_string(&mut response)
@@ -1345,7 +1239,6 @@ mod integration_tests {
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 413"), "{response}");
 
-        // The server is still serving.
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(5)))
@@ -1387,7 +1280,6 @@ mod integration_tests {
         assert!(body.contains("\"len\":17"), "{body}");
     }
 
-    /// Read whatever the server wrote, until it closes or the timeout fires.
     fn read_response(stream: &mut std::net::TcpStream) -> String {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1411,7 +1303,6 @@ mod integration_tests {
             .as_u16()
     }
 
-    /// A chunk-size line of the cap plus one byte, and no newline.
     fn overlong_chunk_line() -> Vec<u8> {
         let mut line = Vec::with_capacity(MAX_LINE_BYTES + 1);
         line.resize(MAX_LINE_BYTES + 1, b'A');
@@ -1420,8 +1311,7 @@ mod integration_tests {
 
     #[test]
     fn an_overlong_chunk_line_does_not_abort() {
-        // Cap plus a small overshoot, and nothing more. Do not aim an
-        // unbounded line at the server.
+        // Overshoot the line cap only slightly; never send an unbounded line.
         let handler = Arc::new(|request: Request| {
             assert_eq!(
                 request.path(),
@@ -1475,7 +1365,6 @@ mod integration_tests {
         assert_eq!(probe_health(port), 200);
     }
 
-    /// Start a server with explicit request deadlines.
     fn start_with_timeouts(handler: Handler, head: Duration, body_stall: Duration) -> u16 {
         let gate: Gate = Arc::new(|_: &Request| GateDecision::Proceed { keep_body: true });
         let server = Arc::new(
@@ -1503,9 +1392,7 @@ mod integration_tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        // A request line and one header, then silence: the head never reaches
-        // its blank line, and no single read blocks long enough for the idle
-        // timeout to be what closes it.
+        // Dribble a head without long gaps to verify the absolute deadline, not the idle timeout.
         write!(stream, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n").unwrap();
 
         let mut response = String::new();
@@ -1548,9 +1435,7 @@ mod integration_tests {
 
     #[test]
     fn a_slow_but_progressing_body_is_accepted() {
-        // The head budget is far shorter than the body takes in total: only a
-        // no-progress budget lets this through. A total body deadline would
-        // fail here, which is why there is not one.
+        // The body may exceed the head budget in total; only its no-progress budget applies.
         let port = start_with_timeouts(
             Arc::new(|request: Request| {
                 Response::json(200, format!("{{\"len\":{}}}", request.body.len()))
@@ -1568,8 +1453,7 @@ mod integration_tests {
             "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 12\r\n\r\n"
         )
         .unwrap();
-        // Six writes 150 ms apart: 900 ms in total, nine times the head
-        // budget, with no gap longer than the 400 ms body budget.
+        // Progress may outlast the head budget if each gap stays below the body-stall limit.
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(150));
             stream.write_all(b"ab").unwrap();

@@ -1,17 +1,10 @@
-//! `eggpass edit`.
-
 use std::process::Command;
 
 use crate::cli::{CommandError, Context};
 use crate::config;
 
-/// Open the configuration file in the user's editor.
-///
-/// The editor is `$EDITOR`, then `$VISUAL`, then the first of `helix`,
-/// `vim` and `nano` that is installed. A value may carry arguments
-/// (`EDITOR="code -w"`); it is split into a program and its arguments and is
-/// never handed to a shell. When the editor exits the file is validated; a
-/// syntax error is reported without touching the file.
+/// The selected editor may include arguments, but is never run through a shell.
+/// Invalid edited config is reported without replacing the existing file.
 pub fn edit(context: &Context) -> Result<(), CommandError> {
     let path = context.paths.config_file().to_path_buf();
     config::ensure_config_file(&path).map_err(|err| CommandError::new(err.to_string()))?;
@@ -42,22 +35,13 @@ pub fn edit(context: &Context) -> Result<(), CommandError> {
     }
 }
 
-/// The editor to run: a program, its arguments, and the value it came from.
 struct Editor {
-    /// The value as written, so a message can quote what the user set.
     label: String,
-    /// The program to run.
     program: String,
-    /// The arguments to pass before the configuration path.
     arguments: Vec<String>,
 }
 
-/// Choose the editor to use.
-///
-/// `$EDITOR` and `$VISUAL` may carry arguments — `code -w`, `vim -u NONE` — so
-/// a value is split into a program and its arguments. An unbalanced quote is
-/// reported rather than silently skipped: falling through to `vi` would launch
-/// the wrong editor and hide the typo.
+/// Unbalanced quotes are errors, not a silent fallback to another editor.
 fn pick_editor() -> Result<Editor, CommandError> {
     for variable in ["EDITOR", "VISUAL"] {
         let Ok(value) = std::env::var(variable) else {
@@ -97,12 +81,8 @@ fn pick_editor() -> Result<Editor, CommandError> {
     })
 }
 
-/// Split an `$EDITOR` value into a program and its arguments.
-///
-/// Whitespace separates words; single and double quotes group and are removed.
-/// A backslash escapes only a quote, a backslash, or whitespace, and is
-/// otherwise an ordinary character, so `C:\tools\ed.exe` survives intact. No
-/// shell is involved, so variables, globs, and pipes do not expand.
+/// Whitespace and quotes group arguments; no shell expansion occurs.
+/// Backslashes escape only quotes, backslashes, or whitespace, preserving Windows paths.
 fn split_editor_command(value: &str) -> Result<Vec<String>, &'static str> {
     let mut parts = Vec::new();
     let mut word = String::new();
@@ -153,7 +133,6 @@ fn split_editor_command(value: &str) -> Result<Vec<String>, &'static str> {
     Ok(parts)
 }
 
-/// Append an escaped character, keeping the backslash when it escapes nothing.
 fn push_escaped(word: &mut String, next: Option<char>) {
     match next {
         Some(character)
@@ -212,7 +191,6 @@ mod tests {
             split(r#""C:\Program Files\ed\ed.exe""#),
             [r#"C:\Program Files\ed\ed.exe"#]
         );
-        // The escapes that are defined still work.
         assert_eq!(split(r#""a\"b""#), ["a\"b"]);
         assert_eq!(split(r"one\ two"), ["one two"]);
     }

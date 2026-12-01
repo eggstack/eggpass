@@ -1,15 +1,5 @@
-//! Chat completions and the Responses API.
-//!
-//! A request is routed to the provider that serves the model it names, has
-//! the provider's request policy applied, and is forwarded upstream. The
-//! answer comes back the same way, with two adaptations:
-//!
-//! * A provider that requires streaming gets `stream: true` whether the
-//!   client asked for a stream or not, so a non-streaming client request is
-//!   answered by collapsing the upstream event stream into one body.
-//! * A provider that only speaks the Responses API gets a Chat Completions
-//!   request translated on the way in, and its answer translated back on the
-//!   way out.
+//! Some providers force streaming or expose only the Responses API,
+//! so Chat Completions requests need stream aggregation or translation.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -34,7 +24,6 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         return missing_model_error();
     }
 
-    // Which provider serves this model?
     let provider_id = context.provider_for(&model);
     let Some(handle) = context.providers.get(&provider_id) else {
         return openai_error(
@@ -47,12 +36,8 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
     let (path, query) = upstream::normalize_target(&request.target);
     let forwarded = upstream::sanitize_headers(&request.headers);
 
-    // Does the provider speak the shape the client used?
-    //
-    // A Responses-only provider speaks the Responses API natively, so a
-    // request to `/v1/responses` is forwarded as it is — only a Chat
-    // Completions request needs translating. Deciding this on the provider
-    // alone would translate a native Responses request into nonsense.
+    // Translate only when the provider and client API shapes differ; a Responses-only
+    // provider must receive native `/v1/responses` requests unchanged.
     let native = match handle.spec.native_paths {
         NativePaths::Both => true,
         NativePaths::ResponsesOnly => path == "/v1/responses",
@@ -63,10 +48,8 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         "/v1/responses".to_string()
     };
 
-    // Did the client want a stream?
     let wants_stream = body_wants_stream(&request.body);
 
-    // The body, translated when the provider does not speak this shape.
     let body = if native {
         request.body.clone()
     } else {
@@ -83,7 +66,6 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         }
     };
 
-    // The provider's own rules about the body.
     let body = apply_policy(&body, &handle.spec.policy);
 
     let target = upstream::build_path(&upstream_path, &query);
@@ -128,13 +110,8 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         .to_string();
     let headers = super::forwarded_headers(&response.headers);
 
-    // An error answer is never an event stream.
-    //
-    // A provider that forces streaming asks for `stream: true`, but the
-    // upstream still answers a rejected request with a plain JSON body. That
-    // body has to be read as an error rather than parsed as a stream, or the
-    // client is told "server error" when the upstream actually said, say,
-    // "model not found" with a 400.
+    // Rejected requests can be plain JSON even when streaming is forced; parse them as
+    // errors or upstream 4xx responses would be misreported as server errors.
     if status >= 400 {
         context.release_upstream_slot();
         let bytes = match response.read_to_vec() {
@@ -153,41 +130,28 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         return response;
     }
 
-    // Whether this is an event stream.
-    //
-    // The `Content-Type` header is not enough on its own: `api.openai.com`
-    // answers a streamed Responses request with **no `Content-Type` header
-    // at all**, so a header-only check sends the stream down the plain-body
-    // path and tries to parse `event: response.created` as JSON.
-    //
-    // A provider that forces `stream: true` was asked for an event stream, so
-    // the answer is one — whatever the header says. The header is still
-    // honoured for providers that stream without being asked to.
+    // Responses streams may omit Content-Type; forced streaming also identifies the
+    // expected stream when headers are absent, while unforced streams rely on the header.
     let is_event_stream =
         content_type.starts_with("text/event-stream") || handle.spec.policy.force_stream;
 
     if is_event_stream {
-        // The upstream is streaming.
         let body = response.body;
 
         if wants_stream {
-            // The client wants the events as they arrive. The slot is held
-            // until the stream ends, because a request that is still
-            // streaming is still in flight.
+            // Keep the upstream slot until the client stream ends; it remains in flight.
             let inner: Box<dyn Read + Send + 'static> = if native {
                 body
             } else {
                 Box::new(ResponsesToChatStream::new(body))
             };
             let stream = ReleasingStream::new(inner, context.upstream_in_flight.clone());
-            // The upstream answered, so the last inference is a success. A
-            // stream that breaks afterwards is the client's problem: the code
-            // it was given is the code that was sent.
+            // Record upstream success before streaming; later downstream read failures do not
+            // change the response the provider answered.
             context.record_inference(provider_id, status);
             return sse::stream(headers, Box::new(stream));
         }
 
-        // The client wants one body: collapse the stream.
         let aggregated = match aggregator::aggregate_responses(body) {
             Ok(aggregated) => aggregated,
             Err(err) => {
@@ -221,8 +185,6 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
                 Response::bytes(200, headers, bytes)
             }
             Aggregated::Failed { code, message } => {
-                // The upstream answered 200 and reported the failure in the
-                // stream. The plain-body path uses the same mapper below.
                 let failure = upstream_failure(code.as_deref(), &message);
                 context.record_inference(provider_id, failure.status);
                 failure
@@ -238,7 +200,6 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         };
     }
 
-    // A plain body.
     let bytes = match response.read_to_vec() {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -253,19 +214,8 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
     };
     context.release_upstream_slot();
 
-    // A successful HTTP status can still carry a Responses error object.
-    // Classify it before translation so the plain-body path preserves the
-    // same message, code, and status mapping as the aggregated stream path.
-    //
-    // `!native` is load-bearing: a native provider speaks the client's shape,
-    // so its 200 body is forwarded byte for byte and reclassifying it would
-    // rewrite a body the client's provider understands. In the shipped
-    // configuration this intercept is latent for ChatGPT, whose spec forces
-    // streaming (`src/provider/openai.rs`): a non-streaming client's 200 body
-    // is collapsed by `aggregate_responses`, whose JSON fallback already
-    // classifies an error object. The intercept is defensive parity for any
-    // future non-forced-stream, non-native provider; the gate is pinned by
-    // `a_native_provider_error_body_is_forwarded_byte_for_byte`.
+    // Preserve successful native responses byte-for-byte; classify only translated bodies
+    // so native error payloads remain in the client's provider-specific shape.
     if !native
         && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
         && let Aggregated::Failed { code, message } = aggregator::classify_plain(&value)
@@ -292,27 +242,19 @@ pub fn complete(request: &Request, context: &ServerContext) -> Response {
         }
     };
 
-    // The status recorded is the one the client was answered with, so a
-    // translation failure is recorded as the failure it is.
+    // Record the status the client received, including translation failures.
     context.record_inference(provider_id, status);
     Response::bytes(status, headers, bytes)
 }
 
-/// Map an upstream Responses error code to a client error response.
-///
-/// This is shared by the plain-body and aggregated-stream paths so message,
-/// code, and status cannot drift between them.
+/// Map upstream Responses errors consistently for plain and aggregated responses.
 fn upstream_failure(code: Option<&str>, message: &str) -> Response {
     let (status, kind) = aggregator::status_for_code(code);
     openai_error_with_code(status, message, kind, code)
 }
 
-/// The upstream's error, in the OpenAI error shape.
-///
-/// The upstream's status, type and code are kept. A client that asked for a
-/// model the provider does not serve has to be told exactly that — a blanket
-/// "server error" hides both the reason and the status, and turns a request
-/// that cannot succeed into something that looks worth retrying.
+/// Preserve upstream status, type, and code so permanent errors such as model-not-found
+/// are not misreported as retryable server failures.
 pub(crate) fn upstream_error(status: u16, body: &[u8]) -> Response {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
     let error = parsed.as_ref().and_then(|value| value.get("error"));
@@ -327,8 +269,7 @@ pub(crate) fn upstream_error(status: u16, body: &[u8]) -> Response {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| {
-            // The upstream answers a rejected parameter with `detail` and no
-            // `error` object at all.
+            // Rejected parameters may use `detail` without an `error` object.
             parsed
                 .as_ref()
                 .and_then(|value| value.get("detail"))
@@ -363,7 +304,6 @@ pub(crate) fn upstream_error(status: u16, body: &[u8]) -> Response {
     openai_error_with_code(status, &message, kind, code.as_deref())
 }
 
-/// Apply a provider's rules to a request body.
 fn apply_policy(body: &[u8], policy: &crate::provider::RequestPolicy) -> Vec<u8> {
     if policy.strip_fields.is_empty()
         && !policy.force_stream
@@ -390,9 +330,7 @@ fn apply_policy(body: &[u8], policy: &crate::provider::RequestPolicy) -> Vec<u8>
         object.insert("store".to_string(), json!(false));
     }
     if policy.require_input_array {
-        // Sign in with ChatGPT wants the conversation as an `input` array. A
-        // client that sent a bare string is talking the Responses shape it
-        // knows, and the provider rejects that, so it is converted here.
+        // ChatGPT expects an input array; convert string-form conversations to that shape.
         if let Some(input) = object.get("input")
             && let Some(text) = input.as_str()
         {
@@ -414,7 +352,6 @@ fn missing_model_error() -> Response {
     )
 }
 
-/// The model a request names.
 fn extract_model(body: &[u8]) -> String {
     serde_json::from_slice::<Value>(body)
         .ok()
@@ -427,7 +364,6 @@ fn extract_model(body: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// Whether the client asked for a streamed answer.
 fn body_wants_stream(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body)
         .ok()
@@ -435,8 +371,6 @@ fn body_wants_stream(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Copy the upstream's headers, minus the ones that describe the hop between
-/// us and the upstream.
 pub fn forwarded_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     const SKIPPED: &[&str] = &[
         "transfer-encoding",
@@ -457,10 +391,7 @@ pub fn forwarded_headers(headers: &[(String, String)]) -> Vec<(String, String)> 
         .collect()
 }
 
-/// A stream that gives an upstream slot back when it ends.
-///
-/// The slot has to be held for as long as the stream is running: a request
-/// that is still streaming is still in flight.
+/// Holds an upstream slot until its response stream ends.
 pub(crate) struct ReleasingStream {
     inner: Box<dyn Read + Send + 'static>,
     counter: Option<Arc<AtomicUsize>>,
@@ -497,7 +428,6 @@ mod tests {
     use super::*;
     use crate::server::http::Body;
 
-    /// The bytes of a response body.
     fn body_bytes(response: &Response) -> &[u8] {
         match &response.body {
             Body::Bytes(bytes) => bytes,
@@ -507,9 +437,8 @@ mod tests {
 
     #[test]
     fn an_upstream_error_keeps_its_status_type_and_code() {
-        // The upstream's answer for a model it does not serve: a 400 with a
-        // `model_not_found` code. Flattening that into a 502 "server error"
-        // tells the client to retry something that cannot succeed.
+        // Preserve the provider's 400 model_not_found response; rewriting it to 502 would
+        // invite retries for a model it cannot serve.
         let body = br#"{
             "detail": "The 'gpt-5-codex' model is not supported when using Codex with a ChatGPT account.",
             "error": {
@@ -534,8 +463,6 @@ mod tests {
 
     #[test]
     fn an_upstream_error_without_an_error_object_uses_its_detail() {
-        // The upstream answers a rejected parameter with `detail` and nothing
-        // else.
         let body = br#"{"detail":"Unsupported parameter: background"}"#;
 
         let response = upstream_error(400, body);
@@ -597,15 +524,14 @@ mod tests {
         assert_eq!(value["stream"], json!(true));
         assert_eq!(value["store"], json!(false));
 
-        // The route accepts a token limit, so a client that sets one means it.
+        // Preserve client token limits; this route accepts `max_output_tokens`.
         assert_eq!(value["max_output_tokens"], 10);
     }
 
     #[test]
     fn the_rejected_fields_are_the_ones_the_route_rejects() {
-        // Every field in the list is one the Sign in with ChatGPT route
-        // answers with "Unsupported parameter". A field that is not rejected
-        // must not be in the list, or a client's request is quietly changed.
+        // Rejected fields must match the route; listing an accepted field would silently
+        // alter client requests.
         for field in crate::provider::openai::REJECTED_FIELDS {
             assert!(
                 !matches!(*field, "max_output_tokens"),

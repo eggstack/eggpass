@@ -1,41 +1,24 @@
-//! Collapsing an event stream into a single response body.
-//!
-//! Sign in with ChatGPT requires `stream: true` on every request. A client
-//! that asked for a non-streaming answer therefore gets an event stream
-//! upstream and one JSON body back, which is what this module does.
-//!
-//! The Responses API says the request succeeded only when a
-//! `response.completed` event arrives, so that event is what the aggregator
-//! waits for. A `response.failed` event is an error, not an answer.
+//! ChatGPT always streams, so non-streaming requests need this adapter.
+//! Only `response.completed` represents success.
 
 use std::io::Read;
 
 use serde_json::Value;
 
-/// The outcome of aggregating a stream.
 #[derive(Debug)]
 pub enum Aggregated {
-    /// The completed response object.
     Completed(Value),
-    /// The response failed.
     Failed {
-        /// The error code, when the provider gave one.
         code: Option<String>,
-        /// The error message.
         message: String,
     },
-    /// The stream ended without a terminal event.
     Incomplete,
 }
 
 /// Collapse a Responses event stream into its final response object.
 pub fn aggregate_responses(body: impl Read) -> Result<Aggregated, String> {
-    // Bytes, not a `String`: a read boundary falls wherever the socket puts
-    // it, and a multi-byte character can straddle one. Decoding per read would
-    // replace half a character with `U+FFFD` — and this body is what a
-    // non-streaming client receives, so the corruption would reach the answer.
-    // The buffer is decoded only up to a blank line, which is an ASCII
-    // boundary and therefore a whole-character one.
+    // Keep bytes until a complete event boundary; decoding each read can split UTF-8.
+    // Blank-line delimiters are ASCII, so decoding there cannot split a character.
     let mut text: Vec<u8> = Vec::new();
     let mut reader = std::io::BufReader::new(body);
     let mut buffer = [0u8; 8192];
@@ -52,9 +35,6 @@ pub fn aggregate_responses(body: impl Read) -> Result<Aggregated, String> {
         }
         text.extend_from_slice(&buffer[..read]);
 
-        // Everything up to the last blank line is complete; the rest is an
-        // event that has not arrived in full yet, so it stays for the next
-        // read.
         let complete = match text.windows(2).rposition(|pair| pair == b"\n\n") {
             Some(index) => {
                 let complete = String::from_utf8_lossy(&text[..index + 2]).into_owned();
@@ -77,7 +57,7 @@ pub fn aggregate_responses(body: impl Read) -> Result<Aggregated, String> {
         }
     }
 
-    // The last event may not have been separated by a blank line.
+    // Process any final event even when the stream ends without a blank-line delimiter.
     let rest = String::from_utf8_lossy(&std::mem::take(&mut text)).into_owned();
     if !rest.trim().is_empty()
         && let Some(value) = parse_event(&rest)
@@ -88,10 +68,8 @@ pub fn aggregate_responses(body: impl Read) -> Result<Aggregated, String> {
     }
 
     if !saw_event {
-        // The upstream did not send an event stream at all. It sent a plain
-        // body: either a response object, or an error object — a refusal or a
-        // rejected request, which arrives as JSON even though a stream was
-        // asked for.
+        // Some upstreams return plain JSON despite streaming being requested; classify it
+        // as either a response or an error.
         let rest = rest.trim();
         if rest.is_empty() {
             return Ok(Aggregated::Incomplete);
@@ -105,13 +83,7 @@ pub fn aggregate_responses(body: impl Read) -> Result<Aggregated, String> {
     Ok(outcome)
 }
 
-/// The status and kind a non-null upstream error object maps to.
-///
-/// Shared by the aggregated-stream and plain-body paths in `chat.rs` so the
-/// two paths cannot drift: one condition, one mapping.
-///
-/// The mapping mirrors the subscription-sharing codes the aggregated path
-/// already used; anything else is a 502 server error.
+/// Shared by stream and plain-body paths to keep upstream error mapping consistent.
 pub(crate) fn status_for_code(code: Option<&str>) -> (u16, &'static str) {
     match code {
         Some("subscription_sharing_usage_limit_exceeded") => (429, "rate_limit_error"),
@@ -122,10 +94,8 @@ pub(crate) fn status_for_code(code: Option<&str>) -> (u16, &'static str) {
     }
 }
 
-/// Classify a body that arrived as one JSON object rather than as a stream.
 pub(crate) fn classify_plain(value: &Value) -> Aggregated {
-    // The Responses object always carries an `error` key, and it is `null` on
-    // success. A key that is merely *present* is not a failure.
+    // The Responses API sets `error` to null on success; only non-null values indicate failure.
     let Some(error) = value.get("error").filter(|error| !error.is_null()) else {
         return Aggregated::Completed(value.clone());
     };
@@ -171,7 +141,6 @@ fn classify(event: &Value) -> Option<Aggregated> {
     }
 }
 
-/// Split a buffer into complete server-sent events.
 fn split_events(buffer: &str) -> Vec<String> {
     let mut events = Vec::new();
     let mut rest = buffer;
@@ -183,7 +152,6 @@ fn split_events(buffer: &str) -> Vec<String> {
     events
 }
 
-/// Read the JSON payload of a server-sent event.
 fn parse_event(event: &str) -> Option<Value> {
     let payload: String = event
         .lines()
@@ -202,8 +170,6 @@ fn parse_event(event: &str) -> Option<Value> {
 mod tests {
     use super::*;
 
-    /// A reader that hands back one byte at a time, so every multi-byte
-    /// character straddles a read boundary.
     struct Trickle {
         data: Vec<u8>,
         at: usize,
@@ -222,8 +188,6 @@ mod tests {
 
     #[test]
     fn a_multibyte_character_split_across_a_read_keeps_its_bytes() {
-        // The aggregated body is what a non-streaming client receives, so a
-        // character torn at a read boundary would corrupt the answer itself.
         let stream = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output_text\":\"héllo wörld ✓\"}}\n\n";
         let data = stream.as_bytes().to_vec();
 
@@ -288,8 +252,6 @@ mod tests {
 
     #[test]
     fn a_plain_response_body_is_taken_as_the_answer() {
-        // The upstream does not always send a stream, even when one was
-        // asked for. A plain response object is the answer.
         let body = "{\"id\":\"resp_10\",\"status\":\"completed\"}";
         let Aggregated::Completed(value) = aggregate_responses(body.as_bytes()).unwrap() else {
             panic!("expected a completed response")

@@ -1,9 +1,6 @@
-//! Optional ChatGPT rate-limit reads from the local Codex app-server.
-//!
-//! This is a usage-only source. It invokes `codex app-server` over its
-//! documented stdio JSON-RPC protocol, reads the account mode without
-//! refreshing it, and asks only for rate limits. It never reads Codex
-//! credential files or participates in Eggpass authentication or inference.
+//! Optional ChatGPT rate-limit reads through the local Codex app-server.
+//! This usage-only JSON-RPC call does not refresh or read Codex credentials and
+//! never participates in Eggpass authentication or inference.
 
 #[cfg(test)]
 use std::ffi::OsStr;
@@ -18,7 +15,6 @@ use serde_json::{Value, json};
 use super::{QuotaWindow, UsageReport, WindowLabel};
 use crate::provider::ProviderId;
 
-/// The fixed label shown when a quota came from Codex rather than Eggpass OAuth.
 pub const SOURCE_LABEL: &str = "Codex app-server (may differ from Eggpass inference account)";
 
 /// One deadline covers process startup and the complete RPC exchange.
@@ -38,7 +34,6 @@ pub(crate) struct CodexCollection {
     pub timed_out: bool,
 }
 
-/// Query Codex and retain whether its bounded session deadline elapsed.
 pub(crate) fn collect_detailed() -> CodexCollection {
     let mut command = Command::new("codex");
     command.arg("app-server");
@@ -54,7 +49,6 @@ fn collect_detailed_with_command(command: Command, timeout: Duration) -> CodexCo
     }
 }
 
-/// Run one app-server session. Kept injectable so tests can use a fake process.
 fn collect_with_command(mut command: Command, timeout: Duration) -> Option<UsageReport> {
     let deadline = Instant::now().checked_add(timeout)?;
     command
@@ -125,7 +119,6 @@ fn collect_with_command(mut command: Command, timeout: Duration) -> Option<Usage
     map_rate_limits(&rate_limits)
 }
 
-/// Ensure the direct child is closed and reaped on every return path.
 struct ManagedChild {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -139,15 +132,13 @@ impl ManagedChild {
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
-        // Closing stdin lets a well-behaved server observe EOF before it is
-        // terminated. kill + wait also handles a server that ignores EOF.
+        // Close stdin for a clean exit; kill and wait if the child ignores EOF.
         self.stdin.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// Drain the child's stderr without retaining its contents.
 fn drain_stderr(stderr: ChildStderr) -> io::Result<()> {
     thread::Builder::new()
         .name("eggpass-codex-stderr".to_string())
@@ -200,7 +191,7 @@ fn read_stdout_lines(stdout: std::process::ChildStdout, sender: SyncSender<Resul
     }
 }
 
-/// Read one newline-terminated record without allowing it to exceed `limit`.
+/// Reject unterminated or oversized JSONL records.
 fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
@@ -242,7 +233,7 @@ fn send_message(stdin: &mut ChildStdin, message: &Value) -> bool {
     })
 }
 
-/// Read a response matching `id`; notifications and other response IDs are ignored.
+/// Ignore notifications and responses with a different JSON-RPC ID.
 fn receive_response(
     responses: &Receiver<Result<Vec<u8>, ()>>,
     id: u64,

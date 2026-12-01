@@ -1,9 +1,5 @@
-//! The local HTTP server.
-//!
-//! The server binds to loopback and nothing else, by default. It speaks the
-//! OpenAI-compatible subset that clients actually use, forwards every request
-//! to the provider that serves the requested model, and never lets a client's
-//! own credentials reach the provider.
+//! Local HTTP server, bound to loopback by default.
+//! Client credentials are never forwarded to providers.
 
 pub mod aggregator;
 pub mod chat;
@@ -54,24 +50,14 @@ use crate::upstream::UpstreamClient;
 
 /// The largest number of simultaneous upstream requests.
 pub const DEFAULT_MAX_UPSTREAM_REQUESTS: usize = 64;
-/// One provider, ready to serve requests.
 pub struct ProviderHandle {
-    /// What the provider is and how it behaves.
     pub spec: ProviderSpec,
-    /// The client the requests go out through.
     pub upstream: UpstreamClient,
-    /// Hands out access tokens, refreshing them when needed.
     pub tokens: Arc<TokenManager>,
 }
 
-/// Everything a request handler needs.
 pub struct ServerContext {
-    /// The address the server is bound to.
-    ///
-    /// The authority guard uses it, along with `port`, to name the host the
-    /// server answers to.
     pub host: String,
-    /// The port the server is listening on.
     pub port: u16,
     /// A key clients may present, taken from the configuration file.
     ///
@@ -82,34 +68,23 @@ pub struct ServerContext {
     ///
     /// This is never counted as a configured client key.
     pub usage_key: String,
-    /// The one-time EggPool enrollment callback, when the integration is enabled.
     pub eggpool_enrollment: Option<Arc<crate::eggpool::EnrollmentStore>>,
-    /// The keys `eggpass` issued to its clients.
     pub keys: Arc<crate::keys::KeyStore>,
-    /// The providers that are available.
     pub providers: HashMap<ProviderId, ProviderHandle>,
-    /// The provider used when no prefix matches the model.
     pub default_provider: ProviderId,
-    /// The routing table.
     pub routing: Routing,
     /// The number of upstream requests in flight.
     ///
     /// This is shared, because a streaming request holds its slot until the
     /// stream has finished, which is after the handler has returned.
     pub upstream_in_flight: Arc<AtomicUsize>,
-    /// The largest number of simultaneous upstream requests.
     pub max_upstream_requests: usize,
-    /// The status of the last inference to each provider.
-    ///
-    /// It is kept in memory and nowhere else: `eggpass usage` reports it for
-    /// a provider that does not publish a quota of its own.
+    /// Process-local last-inference status, reported by `eggpass usage` when a provider has no quota endpoint.
     pub inferences: Arc<crate::inference::InferenceState>,
-    /// One in-memory on-demand usage snapshot and its refresh coordinator.
     pub usage_cache: Arc<usage::UsageCache>,
 }
 
 impl ServerContext {
-    /// The provider that serves a model.
     pub fn provider_for(&self, model: &str) -> ProviderId {
         self.routing.provider_for(model, self.default_provider)
     }
@@ -133,27 +108,20 @@ impl ServerContext {
         }
     }
 
-    /// Give an upstream slot back.
     pub fn release_upstream_slot(&self) {
         self.upstream_in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Record what an inference to a provider was answered with.
-    ///
-    /// The status is the one the proxy answered the client with.
+    /// Record the status the client received for a provider inference.
     pub fn record_inference(&self, provider: ProviderId, status: u16) {
         self.inferences.record(provider, status);
     }
 }
 
-/// Errors raised while starting the server.
 #[derive(Debug)]
 pub enum ServerError {
-    /// The address could not be bound.
     Bind {
-        /// The address that was tried.
         address: String,
-        /// The underlying error.
         source: std::io::Error,
     },
 }
@@ -170,14 +138,12 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
-/// The running server.
 pub struct Server {
     http: Arc<HttpServer>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl Server {
-    /// Bind the server to an address, with explicit limits.
     pub fn bind_with_limits(
         host: &str,
         port: u16,
@@ -206,14 +172,12 @@ impl Server {
         }))
     }
 
-    /// The address the server is listening on.
     pub fn address(&self) -> std::net::SocketAddr {
         self.http
             .local_addr()
             .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
-    /// Serve requests until the server is asked to stop.
     pub fn serve(self: Arc<Self>, context: Arc<ServerContext>) {
         // A SIGTERM asks for a graceful shutdown: stop accepting, let the
         // in-flight requests finish, then exit.
@@ -221,8 +185,7 @@ impl Server {
         let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, flag.clone());
         let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, flag.clone());
 
-        // Keep each signed-in provider's access token fresh even when no
-        // clients are sending requests. A failed check is retried next tick.
+        // Refresh signed-in provider tokens while idle; retry failed checks on the next tick.
         let refresh_workers = spawn_token_refresh_workers(&context);
 
         // The gate sees the request head before the body is read. A refusal
@@ -259,7 +222,6 @@ impl Server {
 
 const TOKEN_REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Start one periodic refresh worker for each provider enabled in this server.
 fn spawn_token_refresh_workers(context: &ServerContext) -> Vec<(mpsc::Sender<()>, JoinHandle<()>)> {
     let mut workers = Vec::new();
     for (provider, handle) in &context.providers {
@@ -312,7 +274,6 @@ fn spawn_token_refresh_workers(context: &ServerContext) -> Vec<(mpsc::Sender<()>
     workers
 }
 
-/// Run checks immediately, then on each interval, until the owner asks us to stop.
 fn run_refresh_worker<F>(stop: mpsc::Receiver<()>, interval: Duration, mut check: F)
 where
     F: FnMut(),
@@ -346,10 +307,6 @@ fn gate_decision(request: &Request, context: &ServerContext) -> http::GateDecisi
     }
 }
 
-/// Whether the handler reads the body. Health does not.
-///
-/// The last-inference route does not either: it answers a question, and a
-/// question carries no body.
 fn keep_body_for(path: &str) -> bool {
     !matches!(
         router::route(path),
@@ -442,9 +399,8 @@ fn handle_request(mut request: Request, context: &ServerContext) -> Response {
     let method_text = request.method.clone();
     let method = method_text.as_str();
 
-    // The method is matched *after* the route, so an endpoint that exists and
-    // takes a different method answers `405` rather than claiming not to
-    // exist. A `404` there sends the user looking for a typo in the path.
+    // Match methods after routing so known endpoints with the wrong method get 405, not 404;
+    // 404 would incorrectly suggest the path does not exist.
     match route {
         router::Route::Health => match method {
             "GET" => health::handle(),
@@ -510,7 +466,6 @@ fn method_not_allowed(method: &str, allowed: &str) -> Response {
     response
 }
 
-/// Whether any client key is configured at all.
 pub fn keys_configured(context: &ServerContext) -> bool {
     !context.api_key.is_empty() || !context.keys.is_empty()
 }
@@ -543,7 +498,6 @@ pub fn is_authorized(context: &ServerContext, request: &Request) -> bool {
     usage_key_authorized(context, request)
 }
 
-/// Whether the dedicated runtime secret is presented for its sole allowed request.
 fn usage_key_authorized(context: &ServerContext, request: &Request) -> bool {
     if context.usage_key.is_empty()
         || request.method != "GET"
@@ -617,7 +571,6 @@ fn presented_keys(request: &Request) -> Vec<String> {
     candidates
 }
 
-/// The token of a `Bearer` authorization header.
 fn strip_bearer(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -627,16 +580,13 @@ fn strip_bearer(value: &str) -> Option<&str> {
     }
 }
 
-/// An error in the OpenAI error shape.
 pub fn openai_error(status: u16, message: &str, kind: &str) -> Response {
     openai_error_with_code(status, message, kind, None)
 }
 
-/// An error in the OpenAI error shape, carrying the provider's own code.
-///
-/// The code is what tells a client what actually went wrong — `model_not_found`
-/// says one thing and `subscription_sharing_usage_limit_exceeded` says another
-/// — so the upstream's code is passed through rather than flattened away.
+/// An OpenAI-shaped error that preserves the provider's code.
+/// The code distinguishes failures such as `model_not_found` and
+/// `subscription_sharing_usage_limit_exceeded`, so it must not be flattened away.
 pub fn openai_error_with_code(
     status: u16,
     message: &str,
@@ -694,8 +644,6 @@ mod authorisation_tests {
 
     fn empty_store() -> Arc<crate::keys::KeyStore> {
         let directory = tempfile::tempdir().expect("temp dir");
-        // The directory is kept alive by the store's own path, and the file is
-        // only read, so dropping the directory handle here is harmless.
         let path = directory.keep().join("keys.json");
         Arc::new(crate::keys::KeyStore::open(path).expect("key store"))
     }
@@ -882,7 +830,6 @@ mod authorisation_tests {
             );
         }
 
-        // The same regular key keeps its existing full route scope and accepted presentations.
         assert!(is_authorized(
             &context,
             &request_at(

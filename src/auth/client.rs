@@ -1,8 +1,5 @@
-//! Eggpass's synchronous host adapter for the async `eggpass-auth` protocol client.
-//!
-//! Runtime ownership lives in [`super::bridge`]. This module keeps the CLI and
-//! proxy interfaces synchronous while delegating OAuth transport and protocol
-//! validation to the shared async library.
+//! Synchronous host adapter for the async `eggpass-auth` protocol client.
+//! Runtime ownership stays in [`super::bridge`].
 
 use std::fmt;
 use std::time::Duration;
@@ -18,19 +15,12 @@ use crate::provider::ProviderSpec;
 /// Errors raised while talking to OAuth endpoints.
 #[non_exhaustive]
 pub enum AuthError {
-    /// The request could not be completed.
     Network,
-    /// A configured OAuth HTTP request deadline elapsed.
     Timeout(&'static str),
-    /// The server answered with an unexpected status code.
     Http { status: u16 },
-    /// The server answered with a standard OAuth error code.
     OAuth { error: String },
-    /// The provider denied a device or browser authorization.
     ProviderDenied(String),
-    /// The device authorization expired before approval.
     DeviceExpired,
-    /// The configuration or response could not be understood.
     InvalidResponse,
 }
 
@@ -79,20 +69,13 @@ impl From<eggpass_auth::Error> for AuthError {
     }
 }
 
-/// Host-side token set used by Eggpass's file adapter.
 #[derive(Clone, Default)]
 pub struct TokenSet {
-    /// The bearer token used against the API.
     pub access_token: String,
-    /// The token used to obtain a new access token.
     pub refresh_token: Option<String>,
-    /// The OpenID Connect identity token.
     pub id_token: Option<String>,
-    /// The token type, normally `Bearer`.
     pub token_type: String,
-    /// The scopes the token was actually granted.
     pub scope: Option<String>,
-    /// The absolute expiry, in seconds since the unix epoch.
     pub expires_at: Option<i64>,
 }
 
@@ -112,16 +95,12 @@ impl fmt::Debug for TokenSet {
     }
 }
 
-/// Account details needed by Eggpass's status output.
 #[derive(Debug, Clone, Default)]
 pub struct UserInfo {
-    /// The provider's identifier for the account.
     pub user_id: Option<String>,
-    /// The account's email address.
     pub email: Option<String>,
 }
 
-/// Async OAuth client exposed through Eggpass's synchronous host boundary.
 #[derive(Clone)]
 pub struct OAuthClient {
     inner: Option<eggpass_auth::OAuthClient>,
@@ -140,8 +119,7 @@ impl fmt::Debug for OAuthClient {
 }
 
 impl OAuthClient {
-    /// Build a client for a provider. Configuration errors are retained and
-    /// returned by the first operation, rather than panicking during startup.
+    /// Configuration errors are returned on first use, not at startup.
     pub fn for_provider(spec: &ProviderSpec, client_id: &str) -> Self {
         match build_library_client(spec, client_id) {
             Ok(inner) => Self {
@@ -157,7 +135,6 @@ impl OAuthClient {
         }
     }
 
-    /// The client id in use.
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
@@ -166,8 +143,7 @@ impl OAuthClient {
         self.inner.as_ref().ok_or(AuthError::InvalidResponse)
     }
 
-    /// Begin a browser authorization transaction using the library's PKCE,
-    /// state, nonce, and provider-parameter handling.
+    /// The pending transaction contains the PKCE verifier; never log or expose it.
     pub fn begin_authorization(
         &self,
         redirect_uri: &str,
@@ -179,8 +155,8 @@ impl OAuthClient {
             .map_err(Into::into)
     }
 
-    /// Validate a callback without consuming its pending transaction, allowing
-    /// an interactive caller to reject bad input and keep waiting for a retry.
+    /// Validation does not consume the pending transaction, so bad callbacks
+    /// can be rejected while the caller continues waiting.
     pub fn validate_authorization_callback(
         &self,
         pending: &PendingAuthorization,
@@ -191,7 +167,6 @@ impl OAuthClient {
             .map_err(Into::into)
     }
 
-    /// Complete a browser callback and exchange its authorization code.
     pub fn complete_authorization(
         &self,
         pending: PendingAuthorization,
@@ -206,7 +181,7 @@ impl OAuthClient {
         .map_err(Into::into)
     }
 
-    /// Complete a fixed-client-ID authorization from a manually pasted code.
+    /// Use only for providers with a fixed client ID.
     pub fn complete_authorization_with_code(
         &self,
         pending: PendingAuthorization,
@@ -221,7 +196,6 @@ impl OAuthClient {
         .map_err(Into::into)
     }
 
-    /// Request a device code through Eggfetch.
     pub fn request_device_code(&self) -> Result<DeviceCode, AuthError> {
         let inner = self.inner()?.clone();
         super::bridge::block_on(async move { inner.request_device_code().await })
@@ -229,8 +203,7 @@ impl OAuthClient {
             .map_err(Into::into)
     }
 
-    /// Poll a device authorization through the library's cancellable, RFC 8628
-    /// polling loop, bounded by the server expiry and caller timeout.
+    /// Uses cancellable RFC 8628 polling bounded by server expiry and timeout.
     pub fn poll_device_authorization(
         &self,
         device: &DeviceCode,
@@ -248,16 +221,12 @@ impl OAuthClient {
         .map_err(Into::into)
     }
 
-    /// Refresh a token. The returned refresh token is optional; callers should
-    /// retain the previous value if the provider omits rotation.
+    /// Retain the previous refresh token if the provider omits rotation.
     pub fn refresh_as(&self, refresh_token: &str, client_id: &str) -> Result<TokenSet, AuthError> {
         self.refresh_as_with_options(refresh_token, client_id, None)
     }
 
-    /// Refresh a token with a shorter per-request deadline.
-    ///
-    /// Used by the daemon's background check so a provider outage cannot hold
-    /// shutdown open for the interactive OAuth client's longer deadline.
+    /// Bound background refresh so provider outages do not hold shutdown open.
     pub fn refresh_as_with_timeout(
         &self,
         refresh_token: &str,
@@ -293,9 +262,7 @@ impl OAuthClient {
         Ok(token_set(tokens))
     }
 
-    /// Revoke a token at this provider. The endpoint argument is retained for
-    /// the host call shape; the validated provider profile selects the actual
-    /// endpoint.
+    /// The validated provider profile selects the revocation endpoint.
     pub fn revoke(&self, _endpoint: &str, token: &str, client_id: &str) -> Result<(), AuthError> {
         let inner = self.inner()?.clone();
         let token = token.to_string();
@@ -305,7 +272,6 @@ impl OAuthClient {
             .map_err(Into::into)
     }
 
-    /// Fetch account details for a bearer token.
     pub fn userinfo(&self, access_token: &str) -> Result<UserInfo, AuthError> {
         let inner = self.inner()?.clone();
         let access_token = access_token.to_string();
@@ -391,10 +357,8 @@ fn token_set(tokens: LibraryTokenSet) -> TokenSet {
     }
 }
 
-/// Extract the `email` and `sub` claims from an OpenID Connect identity token.
-///
-/// The signature is not checked; these claims are only used to display the
-/// account label and the token came directly from the provider's token endpoint.
+/// Decode `email` and `sub` for display only; this does not verify the token
+/// signature. The token came directly from the provider's token endpoint.
 pub fn claims_from_id_token(id_token: &str) -> UserInfo {
     let Some(payload) = id_token.split('.').nth(1) else {
         return UserInfo::default();

@@ -1,8 +1,5 @@
-//! Host-owned bridge from synchronous Eggpass auth boundaries to `eggpass-auth`.
-//!
-//! The OAuth library never creates a runtime. Eggpass owns this runtime and
-//! enters it from a dedicated scoped thread so synchronous callers do not call
-//! `Runtime::block_on` from inside another Tokio runtime.
+//! Host-owned bridge from synchronous auth code to the async `eggpass-auth`
+//! client. A scoped thread avoids calling `Runtime::block_on` inside Tokio.
 
 use std::future::Future;
 use std::sync::OnceLock;
@@ -40,9 +37,8 @@ fn runtime() -> Result<&'static Runtime, BridgeError> {
         .map_err(|_| BridgeError::RuntimeUnavailable)
 }
 
-/// Run one library future on Eggpass's host-owned runtime and return to the
-/// synchronous caller. The future may borrow from the calling stack; scoped
-/// threads keep that borrow valid until the operation completes.
+/// Run a library future from synchronous code. Scoped execution keeps any
+/// borrowed caller state alive until the operation completes.
 pub(crate) fn block_on<F>(future: F) -> Result<F::Output, BridgeError>
 where
     F: Future + Send,

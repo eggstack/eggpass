@@ -1,42 +1,22 @@
-//! The interactive picker.
+//! The interactive and fallback provider picker.
 //!
-//! `eggpass login` and `eggpass logout` both ask the user to choose a
-//! provider. The picker has two modes:
-//!
-//! * **Interactive** — stdin *and* stdout are terminals. `j`/`k` and the arrow
-//!   keys move the cursor, `Enter` selects, `q` or `Esc` cancels, `Ctrl-C`
-//!   interrupts.
-//! * **Fallback** — stdin or stdout is a pipe or a file. A numbered list is
-//!   printed and one line is read.
-//!
-//! The fallback is not optional: every command in this tool is documented as
-//! cron-safe, and a picker that hung on a piped stdin would be a trap.
-//!
-//! The interactive mode follows the family's terminal selector: the screen is
-//! cleared and the frame redrawn from the top on every keystroke, and every
-//! line ends in an explicit `\r\n`. The `\r` matters — raw mode turns off the
-//! kernel's newline translation, so a bare `\n` would step down a line without
-//! returning to the first column and the menu would render as a staircase.
+//! The fallback keeps piped invocations from hanging.
+//! Raw mode disables newline translation, so frames use `\r\n` to keep
+//! each redraw at the first column.
 
 use std::io::{IsTerminal, Write};
 
-/// The instruction line rendered above every interactive menu.
 pub const SELECTOR_INSTRUCTIONS: &str =
     "Use j/k or \u{2191}/\u{2193} to navigate, Enter to select, q/Esc to quit";
 
-/// One entry in the picker.
 #[derive(Debug, Clone)]
 pub struct Choice {
-    /// The value that is returned when the entry is chosen.
     pub id: String,
-    /// The text shown to the user.
     pub label: String,
-    /// A second line, shown in grey.
     pub description: Option<String>,
 }
 
 impl Choice {
-    /// Build a choice with no description.
     pub fn new(id: &str, label: &str) -> Choice {
         Choice {
             id: id.to_string(),
@@ -45,7 +25,6 @@ impl Choice {
         }
     }
 
-    /// Build a choice with a description.
     pub fn described(id: &str, label: &str, description: &str) -> Choice {
         Choice {
             id: id.to_string(),
@@ -55,17 +34,11 @@ impl Choice {
     }
 }
 
-/// Why the picker could not run.
 #[derive(Debug)]
 pub enum PromptError {
-    /// The terminal could not be put into raw mode.
     Terminal(String),
-    /// Reading the answer failed.
     Io(String),
-    /// The user interrupted the picker with `Ctrl-C`.
-    ///
-    /// This is deliberately not the same as cancelling: cancelling is a
-    /// choice, interrupting is the user giving up on the whole command.
+    /// Ctrl-C interrupts the command; it is not a normal cancellation.
     Interrupted,
 }
 
@@ -81,46 +54,30 @@ impl std::fmt::Display for PromptError {
 
 impl std::error::Error for PromptError {}
 
-/// True when both stdin and stdout are interactive terminals.
-///
-/// Both, not just stdin: a terminal on stdin with a pipe on stdout would put
-/// cursor-control sequences into the pipe, and the person reading that pipe
-/// would see the menu rendered as escape codes.
+/// Require both streams to be terminals so cursor escapes never reach a pipe.
 pub fn is_interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// What a single key press means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
-    /// Move to the next entry.
     Next,
-    /// Move to the previous entry.
     Previous,
-    /// Take the highlighted entry.
     Confirm,
-    /// Give up without choosing.
     Cancel,
-    /// Not a key we act on.
     Ignore,
-    /// The user pressed `Ctrl-C`.
     Interrupted,
 }
 
-/// What the bytes following an `Esc` prefix meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeOutcome {
-    /// A standalone `Esc` — cancel.
     Cancel,
-    /// The Up arrow.
     Previous,
-    /// The Down arrow.
     Next,
     /// A malformed or incomplete sequence: redraw, never hang.
     Ignore,
 }
 
-/// Clamp-aware increment used by `j` and the Down arrow.
 pub fn next_index(selected: usize, len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -128,7 +85,6 @@ pub fn next_index(selected: usize, len: usize) -> usize {
     selected.saturating_add(1).min(len - 1)
 }
 
-/// Clamp-aware decrement used by `k` and the Up arrow.
 pub fn prev_index(selected: usize, len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -136,7 +92,6 @@ pub fn prev_index(selected: usize, len: usize) -> usize {
     selected.saturating_sub(1).min(len - 1)
 }
 
-/// Classify a single non-`Esc` input byte.
 pub fn classify_single(byte: u8) -> KeyAction {
     match byte {
         b'j' => KeyAction::Next,
@@ -148,11 +103,6 @@ pub fn classify_single(byte: u8) -> KeyAction {
     }
 }
 
-/// Classify the bytes read after an `Esc` prefix within the bounded wait.
-///
-/// An empty slice means no continuation arrived — a standalone `Esc`, so
-/// cancel. `[A` and `[B` are the Up and Down arrows. Anything else is ignored,
-/// so a malformed or incomplete escape sequence can never hang the picker.
 pub fn classify_escape_sequence(following: &[u8]) -> EscapeOutcome {
     match following {
         [] => EscapeOutcome::Cancel,
@@ -162,11 +112,8 @@ pub fn classify_escape_sequence(following: &[u8]) -> EscapeOutcome {
     }
 }
 
-/// Replace anything that could disturb the terminal with a `?`.
-///
-/// A label can come from the configuration file, so it can contain control
-/// bytes. One of those in the middle of the menu would move the cursor and
-/// corrupt the frame.
+/// Replace terminal control bytes in configuration-derived labels.
+/// Such bytes can move the cursor and corrupt the frame.
 fn sanitize(text: &str) -> String {
     text.chars()
         .map(|character| {
@@ -179,14 +126,7 @@ fn sanitize(text: &str) -> String {
         .collect()
 }
 
-/// Render one full menu frame.
-///
-/// Pure and deterministic, so the exact bytes can be asserted in a test. The
-/// frame clears the screen and homes the cursor, so every keystroke replaces
-/// the menu rather than scrolling a new copy of it.
 pub fn render_frame(title: &str, options: &[Choice], selected: usize) -> String {
-    // Raw mode disables the kernel's newline translation, so a line has to end
-    // with an explicit carriage return as well as a line feed.
     const NL: &str = "\r\n";
 
     let mut frame = String::new();
@@ -208,10 +148,6 @@ pub fn render_frame(title: &str, options: &[Choice], selected: usize) -> String 
     frame
 }
 
-/// Ask the user to choose one of `options`.
-///
-/// Returns `None` when the user cancels, and `Err` when the terminal or the
-/// input could not be read.
 pub fn select(label: &str, options: &[Choice]) -> Result<Option<String>, PromptError> {
     if options.is_empty() {
         return Ok(None);
@@ -236,7 +172,6 @@ pub fn select(label: &str, options: &[Choice]) -> Result<Option<String>, PromptE
     }
 }
 
-/// The numbered-list picker, used when the terminal is not interactive.
 fn select_fallback(label: &str, options: &[Choice]) -> Result<Option<String>, PromptError> {
     let mut out = std::io::stdout();
     writeln!(out, "{label}").map_err(|err| PromptError::Io(err.to_string()))?;
@@ -262,7 +197,6 @@ fn select_fallback(label: &str, options: &[Choice]) -> Result<Option<String>, Pr
 
         let answer = answer.trim();
         if answer.is_empty() {
-            // An empty line, or end of input, means "no selection".
             return Ok(None);
         }
 
@@ -270,8 +204,6 @@ fn select_fallback(label: &str, options: &[Choice]) -> Result<Option<String>, Pr
             Ok(number) if number >= 1 && number <= options.len() => {
                 return Ok(Some(options[number - 1].id.clone()));
             }
-            // An answer we do not understand is a mistake, not a failure: say
-            // so and let the user try again.
             _ => {
                 writeln!(out, "  `{answer}` is not one of the choices.")
                     .map_err(|err| PromptError::Io(err.to_string()))?;
@@ -282,10 +214,6 @@ fn select_fallback(label: &str, options: &[Choice]) -> Result<Option<String>, Pr
     }
 }
 
-/// Run the interactive selector on an explicit input file descriptor.
-///
-/// The descriptor is a parameter so the selector can be driven by a
-/// pseudoterminal in a test, rather than only by the process's own stdin.
 #[cfg(unix)]
 fn run_interactive_on(
     input: std::os::fd::BorrowedFd<'_>,
@@ -320,9 +248,8 @@ fn run_interactive_on(
         original,
     };
 
-    // Bounded wait, in deciseconds, for the bytes following an `Esc` prefix,
-    // so a standalone `Esc` cancels promptly while an arrow key's CSI
-    // sequence still parses. It never blocks indefinitely after `Esc`.
+    // Use a bounded wait after Esc so a lone Esc cancels promptly while arrow
+    // sequences still parse.
     const ESCAPE_WAIT_DECISECONDS: u8 = 1;
 
     let mut selected = 0usize;
@@ -338,7 +265,6 @@ fn run_interactive_on(
         let mut byte = [0_u8; 1];
         let count = read(input, &mut byte).map_err(|err| PromptError::Io(err.to_string()))?;
         if count == 0 {
-            // End of input: treat it as a cancel.
             return Ok(None);
         }
 
@@ -463,15 +389,13 @@ mod tests {
 
     #[test]
     fn every_line_in_the_frame_ends_with_a_carriage_return_and_a_line_feed() {
-        // Raw mode turns off the kernel's newline translation. A bare `\n`
-        // would step down a line without returning to the first column, and
-        // the menu would render as a staircase.
+        // Raw mode disables newline translation; emit CRLF so each frame starts
+        // at column one.
         let frame = render_frame("Select a provider:", &choices(), 0);
         assert!(
             !frame.contains('\n') || frame.matches('\n').count() == frame.matches("\r\n").count()
         );
         assert!(frame.contains("\r\n"), "{frame:?}");
-        // Every line feed is preceded by a carriage return.
         let mut previous = b'\r';
         for byte in frame.bytes() {
             if byte == b'\n' {
@@ -511,8 +435,6 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        /// Drive the selector over a real pseudoterminal and return what it
-        /// chose, plus the terminal settings before and after.
         fn run_selector_on_pty(
             input: &[u8],
             options: &[Choice],
@@ -523,8 +445,8 @@ mod tests {
         ) {
             let pty = openpty(None, None).expect("openpty");
             let slave = pty.slave;
-            // Put the master side into non-blocking mode through the safe std
-            // API so the drain loop cannot block.
+            // Use the safe std API to make the PTY master nonblocking, so the drain loop
+            // cannot block.
             let master = UnixStream::from(pty.master);
             master.set_nonblocking(true).expect("master nonblocking");
             let original = tcgetattr(&slave).expect("slave tcgetattr");
@@ -538,8 +460,8 @@ mod tests {
                         run_interactive_on(slave.as_fd(), &mut writer, "PTY test", options);
                     let _ = sender.send(outcome);
                 });
-                // Wait briefly for the selector to install raw mode, so the
-                // master input is not consumed by the pre-raw line discipline.
+                // Wait for raw mode before writing input, or the PTY line discipline may
+                // consume it.
                 let raw_start = Instant::now();
                 loop {
                     let current = tcgetattr(&slave).expect("poll slave termios");
@@ -653,10 +575,8 @@ mod tests {
             restored: &nix::sys::termios::Termios,
         ) {
             use nix::sys::termios::LocalFlags;
-            // macOS sets PENDIN as a side effect of `tcsetattr` on a PTY slave,
-            // even for a bare raw round-trip with no I/O. PENDIN is not part of
-            // the raw transition, so mask it and compare the raw-relevant
-            // fields explicitly.
+            // macOS sets PENDIN after PTY `tcsetattr`, even without I/O; mask it when
+            // comparing raw-mode restoration.
             assert_eq!(
                 original.input_flags, restored.input_flags,
                 "input flags restored"

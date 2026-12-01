@@ -1,12 +1,7 @@
-//! The user-editable configuration file.
-//!
-//! The format is TOML and lives at `~/.config/eggpass/config.toml`. A missing
-//! file is not an error — the defaults are used. A malformed file *is* an error:
-//! we never silently reset a file the user hand-edited.
-//!
-//! Unknown keys are preserved when we rewrite the file, and comments survive
-//! because `eggpass port` and `eggpass host` perform a surgical text edit
-//! rather than a parse-and-reserialise round trip.
+//! User-editable TOML configuration at `~/.config/eggpass/config.toml`.
+//! Missing files use defaults; malformed files fail rather than erase hand edits.
+//! Textual edits for `eggpass port` and `eggpass host` preserve unknown keys
+//! and comments.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,29 +10,21 @@ use serde::Deserialize;
 
 use crate::provider::ProviderId;
 
-/// Default listen port.
 pub const DEFAULT_PORT: u16 = 8484;
 
-/// Default bind address.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 
-/// The upstream that serves model requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upstream {
-    /// `https://api.x.ai/v1` — the full x.ai catalog.
+    /// `https://api.x.ai/v1`, the full x.ai catalog.
     Api,
-    /// `https://cli-chat-proxy.grok.com/v1` — the Grok Build proxy.
+    /// `https://cli-chat-proxy.grok.com/v1`, the Grok Build proxy.
     Build,
 }
 
 impl Upstream {
-    /// The base URL requests are sent to.
-    ///
-    /// The origin, without the `/v1` prefix.
-    ///
-    /// The request path always carries the `/v1` prefix, so the base URL has
-    /// to be the origin. A base URL that ended in `/v1` would send every
-    /// request to `/v1/v1/...`.
+    /// The origin without `/v1`. Request paths already include that prefix;
+    /// including it here would send requests to `/v1/v1/...`.
     pub fn origin(self) -> &'static str {
         match self {
             Upstream::Api => "https://api.x.ai",
@@ -53,7 +40,6 @@ impl Upstream {
         }
     }
 
-    /// Parse the configuration-file spelling of an upstream.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "api" => Ok(Upstream::Api),
@@ -65,7 +51,6 @@ impl Upstream {
     }
 }
 
-/// Verbosity of the daemon log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
     Error,
@@ -75,7 +60,6 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    /// Parse the configuration-file spelling of a level.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "error" => Ok(LogLevel::Error),
@@ -109,7 +93,6 @@ pub fn normalize_host(value: &str) -> Result<String, String> {
     }
 }
 
-/// Whether a bind address is reachable from outside this machine.
 pub fn is_loopback_host(host: &str) -> bool {
     match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
@@ -118,16 +101,11 @@ pub fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// The x.ai OAuth settings.
 #[derive(Debug, Clone)]
 pub struct XaiOAuth {
-    /// The public client id.
     pub client_id: String,
-    /// The OAuth issuer.
     pub issuer: String,
-    /// The scopes to request.
     pub scopes: Vec<String>,
-    /// The `referrer` parameter sent to x.ai.
     pub referrer: String,
 }
 
@@ -145,18 +123,12 @@ impl Default for XaiOAuth {
     }
 }
 
-/// The ChatGPT OAuth settings.
 #[derive(Debug, Clone)]
 pub struct OpenAiOAuth {
-    /// The OAuth issuer.
     pub issuer: String,
-    /// The scopes to request.
     pub scopes: Vec<String>,
-    /// The name shown to the user on the consent screen.
     pub agent_name_hint: String,
-    /// The resource the token is minted for.
     pub resource: String,
-    /// The stable identifier for this installation.
     pub ext_agent_host_id: Option<String>,
 }
 
@@ -175,21 +147,15 @@ impl Default for OpenAiOAuth {
     }
 }
 
-/// The OAuth settings, per provider.
 #[derive(Debug, Clone, Default)]
 pub struct OAuth {
-    /// x.ai.
     pub xai: XaiOAuth,
-    /// ChatGPT.
     pub openai: OpenAiOAuth,
 }
 
-/// The settings for one provider.
 #[derive(Debug, Clone)]
 pub struct ProviderSettings {
-    /// Whether the provider is used at all.
     pub enabled: bool,
-    /// Which upstream serves this provider's requests.
     pub upstream: Upstream,
 }
 
@@ -202,17 +168,13 @@ impl Default for ProviderSettings {
     }
 }
 
-/// The per-provider settings.
 #[derive(Debug, Clone, Default)]
 pub struct Providers {
-    /// x.ai.
     pub xai: ProviderSettings,
-    /// ChatGPT.
     pub openai: ProviderSettings,
 }
 
 impl Providers {
-    /// The settings for one provider.
     pub fn get(&self, id: ProviderId) -> &ProviderSettings {
         match id {
             ProviderId::Xai => &self.xai,
@@ -221,7 +183,6 @@ impl Providers {
     }
 }
 
-/// How a model name is mapped onto a provider.
 #[derive(Debug, Clone, Default)]
 pub struct Routing {
     /// The provider used when no prefix matches.
@@ -233,8 +194,7 @@ pub struct Routing {
 impl Routing {
     /// The provider that serves a model.
     ///
-    /// The longest matching prefix wins. A model no prefix matches goes to the
-    /// default provider.
+    /// The longest matching prefix wins; unmatched models use the default.
     pub fn provider_for(&self, model: &str, fallback: ProviderId) -> ProviderId {
         let mut best: Option<(usize, ProviderId)> = None;
         for (prefix, provider) in &self.prefixes {
@@ -249,18 +209,11 @@ impl Routing {
     }
 }
 
-/// The upstream timeouts, in seconds.
-///
-/// The defaults are generous on purpose: a long ChatGPT answer can take
-/// minutes to stream, and cutting a stream off mid-sentence is worse than
-/// waiting.
+/// Timeouts in seconds. Defaults allow long ChatGPT streams to complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
-    /// How long establishing a connection may take.
     pub connect_seconds: u64,
-    /// The ceiling on a whole request, in seconds.
     pub global_seconds: u64,
-    /// The ceiling on reading the response body, in seconds.
     pub body_seconds: u64,
 }
 
@@ -274,20 +227,15 @@ impl Default for Timeouts {
     }
 }
 
-/// The limits the local HTTP server works within.
+/// Resource limits for the local HTTP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLimits {
-    /// The largest number of simultaneous connections.
     pub max_connections: usize,
-    /// The largest request body, including inline media.
+    /// Includes inline media, which counts toward the same cap.
     pub max_body_bytes: usize,
-    /// How long a kept-alive connection may sit idle, in seconds.
     pub idle_timeout_seconds: u64,
-    /// How long a single write may stall, in seconds.
     pub write_timeout_seconds: u64,
-    /// How long the whole request head may take, from its first byte.
     pub head_timeout_seconds: u64,
-    /// How long a body read may make no progress, in seconds.
     pub body_stall_timeout_seconds: u64,
 }
 
@@ -304,12 +252,9 @@ impl Default for ServerLimits {
     }
 }
 
-/// Where the releases are published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSettings {
-    /// The GitHub repository, as `owner/name`.
     pub repository: String,
-    /// The release manifest's file name inside a release.
     pub manifest_name: String,
 }
 
@@ -322,56 +267,35 @@ impl Default for UpdateSettings {
     }
 }
 
-/// Non-secret settings for the optional EggPool integration.
-///
-/// `ca` is a filesystem path; credentials and PEM contents do not belong in
-/// the configuration file.
+/// Non-secret EggPool settings. `ca` is a filesystem path; credentials and PEM
+/// contents do not belong in the configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EggpoolSettings {
-    /// Whether EggPool integration is enabled.
     pub enabled: bool,
-    /// EggPool control endpoint.
     pub control: Option<String>,
-    /// Server name presented to EggPool.
     pub server_name: Option<String>,
-    /// Path to the CA certificate file (not certificate PEM contents).
+    /// A CA file path, never PEM contents.
     pub ca: Option<PathBuf>,
-    /// Optional agent label.
     pub label: Option<String>,
 }
 
-/// The effective configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The address the server binds to.
     pub host: String,
-    /// TCP port the server listens on.
     pub port: u16,
-    /// Which upstream serves requests. Kept for the single-provider layout;
-    /// `providers.xai.upstream` is the authority when it is set.
+    /// Legacy single-provider default; `providers.xai.upstream` takes precedence.
     pub upstream: Upstream,
-    /// Key clients must present. It is accepted alongside issued keys.
-    ///
-    /// When this is empty and the key store is empty, the server refuses every
-    /// request rather than accepting anything, and `eggpass run` will not start.
+    /// Optional compatibility key, accepted alongside issued keys. If this and
+    /// the key store are empty, the server refuses requests and will not start.
     pub api_key: String,
-    /// Log verbosity.
     pub log_level: LogLevel,
-    /// Allow binding a privileged port (< 1024).
     pub allow_privileged_port: bool,
-    /// The per-provider settings.
     pub providers: Providers,
-    /// How models are routed.
     pub routing: Routing,
-    /// The OAuth settings.
     pub oauth: OAuth,
-    /// The upstream timeouts.
     pub timeouts: Timeouts,
-    /// The local server's limits.
     pub server: ServerLimits,
-    /// Where the releases are published.
     pub update: UpdateSettings,
-    /// Optional EggPool integration settings.
     pub eggpool: EggpoolSettings,
 }
 
@@ -398,7 +322,6 @@ impl Default for Config {
     }
 }
 
-/// The template written when no configuration file exists yet.
 pub const DEFAULT_CONFIG_TOML: &str = r#"# eggpass configuration
 #
 # This file is plain TOML and is safe to edit by hand.
@@ -494,23 +417,22 @@ agent_name_hint = "eggpass"
 resource = "https://api.openai.com/v1"
 "#;
 
-/// Errors produced while reading or writing the configuration.
 #[derive(Debug)]
 pub enum ConfigError {
-    /// The file could not be read or written.
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// The file is not valid TOML, or holds a value we cannot use.
     Parse {
         path: PathBuf,
         line: Option<usize>,
         column: Option<usize>,
         message: String,
     },
-    /// A value in the file is out of range.
-    Invalid { path: PathBuf, message: String },
+    Invalid {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -539,7 +461,6 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// The raw shape of the file, before validation.
 #[derive(Debug, Deserialize, Default)]
 struct RawConfig {
     host: Option<String>,
@@ -557,7 +478,6 @@ struct RawConfig {
     eggpool: Option<RawEggpool>,
 }
 
-/// The raw shape of the `[update]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawUpdate {
     repository: Option<String>,
@@ -577,7 +497,6 @@ struct RawEggpool {
     extra: BTreeMap<String, toml::Value>,
 }
 
-/// The raw shape of the `[timeouts]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawTimeouts {
     connect_seconds: Option<u64>,
@@ -585,7 +504,6 @@ struct RawTimeouts {
     body_seconds: Option<u64>,
 }
 
-/// The raw shape of the `[server]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawServer {
     max_connections: Option<usize>,
@@ -596,41 +514,36 @@ struct RawServer {
     body_stall_timeout_seconds: Option<u64>,
 }
 
-/// The raw shape of the `[providers]` tables.
 #[derive(Debug, Deserialize, Default)]
 struct RawProviders {
     xai: Option<RawProvider>,
     openai: Option<RawProvider>,
 }
 
-/// The raw shape of one `[providers.*]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawProvider {
     enabled: Option<bool>,
     upstream: Option<String>,
 }
 
-/// The raw shape of the `[routing]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawRouting {
     default_provider: Option<String>,
     prefixes: Option<BTreeMap<String, String>>,
 }
 
-/// The raw shape of the `[oauth]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawOAuth {
-    // The legacy flat form, which described x.ai.
+    // Legacy flat spelling for x.ai.
     client_id: Option<String>,
     issuer: Option<String>,
     scopes: Option<ScopesValue>,
     referrer: Option<String>,
-    // The per-provider form.
+    // Provider-specific form.
     xai: Option<RawXaiOAuth>,
     openai: Option<RawOpenAiOAuth>,
 }
 
-/// The raw shape of the `[oauth.xai]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawXaiOAuth {
     client_id: Option<String>,
@@ -639,7 +552,6 @@ struct RawXaiOAuth {
     referrer: Option<String>,
 }
 
-/// The raw shape of the `[oauth.openai]` table.
 #[derive(Debug, Deserialize, Default)]
 struct RawOpenAiOAuth {
     issuer: Option<String>,
@@ -660,7 +572,6 @@ enum ScopesValue {
 }
 
 impl ScopesValue {
-    /// The scopes, as a list.
     fn into_vec(self) -> Vec<String> {
         match self {
             ScopesValue::One(text) => text.split_whitespace().map(str::to_string).collect(),
@@ -923,15 +834,12 @@ impl Config {
         Ok(config)
     }
 
-    /// The OpenAI-compatible base URL clients should point at.
     pub fn api_base_url(&self) -> String {
         format!("http://{}:{}/v1", self.host, self.port)
     }
 }
 
-/// Create the configuration file with defaults if it does not exist yet.
-///
-/// Returns `true` when the file was created.
+/// Create the default configuration if absent. Returns `true` only if created.
 pub fn ensure_config_file(path: &Path) -> Result<bool, ConfigError> {
     if path.exists() {
         return Ok(false);
@@ -949,22 +857,16 @@ pub fn ensure_config_file(path: &Path) -> Result<bool, ConfigError> {
     Ok(true)
 }
 
-/// Change the `port` key in the configuration file, preserving everything else.
-///
-/// The edit is textual so that comments, key order and unknown keys survive.
+/// Change `port` textually so comments, key order, and unknown keys survive.
 pub fn set_port(path: &Path, port: u16) -> Result<(), ConfigError> {
     set_top_level_value(path, "port", &port.to_string())
 }
 
-/// Change the `host` key in the configuration file, preserving everything else.
 pub fn set_host(path: &Path, host: &str) -> Result<(), ConfigError> {
     set_top_level_value(path, "host", &format!("\"{host}\""))
 }
 
-/// Record the ChatGPT host id in the configuration file.
-///
-/// The key lives inside the `[oauth.openai]` table, so this is a table-aware
-/// edit rather than a top-level one.
+/// Record the ChatGPT host id inside `[oauth.openai]`, not at the top level.
 pub fn set_host_id(path: &Path, host_id: &str) -> Result<(), ConfigError> {
     ensure_config_file(path)?;
 
@@ -981,16 +883,14 @@ pub fn set_host_id(path: &Path, host_id: &str) -> Result<(), ConfigError> {
 
     let updated = replace_in_table(&original, "oauth.openai", "ext_agent_host_id", host_id);
 
-    // The edit must still produce a valid configuration.
+    // Validate the edited TOML before replacing the file.
     Config::parse(&updated, path)?;
 
     write_file(path, &updated)
 }
 
-/// Update the EggPool settings while preserving unrelated TOML text.
-///
-/// Only non-secret configuration is written; credentials and PEM material are
-/// rejected by validation and never serialized here.
+/// Update non-secret EggPool settings without rewriting unrelated TOML text.
+/// Credential-like keys and PEM contents are rejected, never serialized.
 pub fn set_eggpool_settings(path: &Path, settings: &EggpoolSettings) -> Result<(), ConfigError> {
     validate_eggpool(settings, path)?;
     ensure_config_file(path)?;
@@ -1032,21 +932,17 @@ pub fn set_eggpool_settings(path: &Path, settings: &EggpoolSettings) -> Result<(
     write_file(path, &updated)
 }
 
-/// Serialize a TOML string value, including any required escaping.
 fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
 }
 
-/// Replace a key inside a named table, appending it to the table if needed.
-///
-/// The table is named by its dotted path, so `oauth.openai` means the
-/// `[oauth.openai]` header.
+/// Replace a key in a named table. The table is a dotted path such as
+/// `oauth.openai`.
 fn replace_in_table(text: &str, table: &str, key: &str, value: &str) -> String {
     let value = toml_string(value);
     replace_in_table_value(text, table, key, &value)
 }
 
-/// Replace a TOML value inside a named table, appending it if needed.
 fn replace_in_table_value(text: &str, table: &str, key: &str, value: &str) -> String {
     let header = format!("[{table}]");
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -1070,7 +966,6 @@ fn replace_in_table_value(text: &str, table: &str, key: &str, value: &str) -> St
     }
 
     let Some(start) = table_start else {
-        // The table is not there yet: add it at the end of the file.
         let mut out = text.trim_end().to_string();
         if !out.is_empty() {
             out.push('\n');
@@ -1106,12 +1001,11 @@ fn replace_in_table_value(text: &str, table: &str, key: &str, value: &str) -> St
         return join_lines(&lines, text.ends_with('\n'));
     }
 
-    // The key is not in the table yet: add it at the end of the table.
     lines.insert(table_end, format!("{key} = {value}"));
     join_lines(&lines, text.ends_with('\n'))
 }
 
-/// Remove a key from a named table while retaining any inline comment.
+/// Remove a key while retaining inline comments.
 fn remove_in_table(text: &str, table: &str, key: &str) -> String {
     let header = format!("[{table}]");
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -1161,8 +1055,6 @@ fn remove_in_table(text: &str, table: &str, key: &str) -> String {
 
 /// Change one top-level key in the configuration file, preserving everything else.
 fn set_top_level_value(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
-    // Start from the documented template when there is no file yet, so the
-    // result is a complete, commented configuration.
     ensure_config_file(path)?;
 
     let original = match std::fs::read_to_string(path) {
@@ -1176,7 +1068,7 @@ fn set_top_level_value(path: &Path, key: &str, value: &str) -> Result<(), Config
         }
     };
 
-    // Refuse to touch a file we cannot understand.
+    // Refuse edits when the current TOML cannot be parsed.
     if !original.trim().is_empty() {
         toml::from_str::<toml::Table>(&original).map_err(|err| {
             let (line, column) = match err.span() {
@@ -1197,17 +1089,14 @@ fn set_top_level_value(path: &Path, key: &str, value: &str) -> Result<(), Config
 
     let updated = replace_top_level(&original, key, value);
 
-    // The edit must still produce a valid configuration.
+    // Validate the edited TOML before replacing the file.
     Config::parse(&updated, path)?;
 
     write_file(path, &updated)
 }
 
-/// Replace a top-level value in TOML text, appending the key if needed.
-///
-/// Only a top-level key is touched — a key inside a table belongs to that
-/// table. When the key is missing it is inserted *before* the first table
-/// header, because a top-level key after a table header would belong to it.
+/// Replace a top-level value. Insert a missing key before the first table
+/// header so it does not become part of that table.
 fn replace_top_level(text: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut in_table = false;
@@ -1232,7 +1121,7 @@ fn replace_top_level(text: &str, key: &str, value: &str) -> String {
             continue;
         }
 
-        // Replace the value only, leaving the spacing around `=` alone.
+        // Preserve spacing around `=` in hand-edited configuration.
         let eq_absolute = line.len() - trimmed.len() + eq;
         let after_eq = &line[eq_absolute + 1..];
         let padding = after_eq.len() - after_eq.trim_start().len();
@@ -1252,7 +1141,6 @@ fn replace_top_level(text: &str, key: &str, value: &str) -> String {
     join_lines(&lines, text.ends_with('\n'))
 }
 
-/// Join lines back together, restoring the trailing newline if there was one.
 fn join_lines(lines: &[String], trailing_newline: bool) -> String {
     let mut out = lines.join("\n");
     if !out.is_empty() && (trailing_newline || !out.ends_with('\n')) {
@@ -1261,7 +1149,6 @@ fn join_lines(lines: &[String], trailing_newline: bool) -> String {
     out
 }
 
-/// Find the byte offset of the `=` in a `key = value` line.
 fn find_assignment(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut in_string = false;
@@ -1291,7 +1178,6 @@ fn find_assignment(line: &str) -> Option<usize> {
     None
 }
 
-/// Find the offset of a trailing `#` comment inside a value.
 fn comment_start(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     let mut in_string = false;
@@ -1320,7 +1206,6 @@ fn comment_start(value: &str) -> Option<usize> {
     None
 }
 
-/// Validate the non-secret EggPool settings and their conditional requirements.
 fn validate_eggpool(settings: &EggpoolSettings, path: &Path) -> Result<(), ConfigError> {
     let ca = settings
         .ca
@@ -1386,7 +1271,6 @@ fn validate_eggpool_extras(
     Ok(())
 }
 
-/// Whether a key names credential material rather than a non-secret setting.
 fn credential_like_key(key: &str) -> bool {
     let normalized: String = key
         .chars()
@@ -1409,7 +1293,6 @@ fn credential_like_key(key: &str) -> bool {
     .any(|hint| normalized.contains(hint))
 }
 
-/// Whether a TOML value contains credential-like keys or a PEM block marker.
 fn contains_prohibited_eggpool_data(value: &toml::Value) -> bool {
     match value {
         toml::Value::String(text) => text.contains("-----BEGIN "),
@@ -1421,7 +1304,6 @@ fn contains_prohibited_eggpool_data(value: &toml::Value) -> bool {
     }
 }
 
-/// Validate a port number coming from the configuration file.
 fn validate_port(port: i64, path: &Path) -> Result<u16, ConfigError> {
     if !(1..=65535).contains(&port) {
         return Err(ConfigError::Invalid {
@@ -1432,7 +1314,6 @@ fn validate_port(port: i64, path: &Path) -> Result<u16, ConfigError> {
     Ok(port as u16)
 }
 
-/// Write text to a path, creating the parent directory when needed.
 fn write_file(path: &Path, text: &str) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1448,15 +1329,13 @@ fn write_file(path: &Path, text: &str) -> Result<(), ConfigError> {
         source,
     })?;
 
-    // The file may carry a hand-written `api_key`, so it is as sensitive as
-    // the credential files beside it.
+    // This file may contain a hand-written `api_key`, so protect it like credentials.
     crate::paths::restrict_permissions(path, 0o600).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })
 }
 
-/// Translate a byte offset into a 1-based line and column.
 fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
     let offset = offset.min(text.len());
     let mut line = 1usize;
@@ -1558,8 +1437,6 @@ mod tests {
         assert_eq!(config.server.head_timeout_seconds, 5);
         assert_eq!(config.server.body_stall_timeout_seconds, 7);
 
-        // A zero budget would close a request the moment its first byte
-        // arrived, so parsing floors it like `max_connections`.
         let zeroed = Config::parse(
             "[server]\nhead_timeout_seconds = 0\nbody_stall_timeout_seconds = 0\n",
             Path::new("config.toml"),

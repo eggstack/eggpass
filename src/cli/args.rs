@@ -1,182 +1,109 @@
-//! A hand-rolled argument parser.
+//! A hand-rolled parser avoids a dependency for this small CLI.
 //!
-//! Ten subcommands do not justify a parser dependency, so this module does
-//! the small amount of work itself: global flags may appear before or after the
-//! subcommand, `--help` works per command, and anything unrecognised is a
-//! usage error.
+//! Global flags work before or after the subcommand, help is per command, and
+//! unknown arguments are usage errors.
 
 use std::path::PathBuf;
 
 use crate::provider::{ProviderId, media_probe};
 
-/// The subcommand the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Authenticate with a provider over OAuth.
     Login {
-        /// Use the device-code flow rather than the browser.
         device: bool,
-        /// Use the browser flow rather than the device-code flow.
         oauth: bool,
-        /// The provider to sign in with, when it was named.
         provider: Option<ProviderId>,
     },
-    /// Revoke and remove stored credentials.
     Logout {
-        /// The provider to sign out of, when it was named.
         provider: Option<ProviderId>,
     },
-    /// Force-refresh a provider's stored credentials.
     Refresh {
-        /// The provider to refresh, when it was named.
         provider: Option<ProviderId>,
     },
-    /// Report account and daemon state.
     Status,
-    /// Report how much of the subscription allowance remains.
     Usage {
-        /// The provider to ask, when it was named.
         provider: Option<ProviderId>,
-        /// Print the report as JSON.
         json: bool,
     },
-    /// Measure a provider endpoint outside the proxy.
     Probe {
-        /// What to measure.
         action: ProbeAction,
     },
-    /// Start the server as a background daemon.
     Run {
-        /// Stay in the foreground instead of detaching.
         foreground: bool,
     },
-    /// Stop the running daemon.
     Stop,
-    /// Stop, then start.
     Restart,
-    /// Show or change the listen port.
     Port {
-        /// The new port, when one was given.
         port: Option<u16>,
     },
-    /// Show or change the bind address.
     Host {
-        /// The new host, when one was given.
         host: Option<String>,
     },
-    /// Open the configuration file in an editor.
     Edit,
-    /// Start the daemon only if it is not already running.
     Croncheck,
-    /// Update to the latest released version.
     Update {
-        /// An exact version to install instead of the latest one.
         version: Option<String>,
-        /// Report what would happen without changing anything.
         check: bool,
     },
-    /// Issue, list and revoke the keys clients use.
     Key {
-        /// What to do with the keys.
         action: KeyAction,
     },
-    /// Configure or revoke an EggPool client connection.
     Eggpool {
-        /// What to do with the EggPool connection.
         action: EggpoolAction,
     },
 }
 
-/// What `eggpass probe` was asked to measure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeAction {
-    /// Ask a provider directly whether it serves a media endpoint.
     Media {
-        /// The provider to ask.
         provider: ProviderId,
-        /// The model slug to send.
         model: String,
-        /// An explicit candidate path, when one was given.
         path: Option<String>,
-        /// A file holding the JSON request body, when one was given.
         body: Option<PathBuf>,
-        /// Print the report as JSON.
         json: bool,
     },
 }
 
-/// What `eggpass key` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
-    /// Mint a key and show it once.
-    Add {
-        /// What the key is for, when the user said.
-        label: Option<String>,
-    },
-    /// Show the keys that exist.
+    Add { label: Option<String> },
     List,
-    /// Take a key away.
-    Revoke {
-        /// The number of the key to take away.
-        id: Option<u32>,
-        /// Whether to take every key away.
-        all: bool,
-    },
+    Revoke { id: Option<u32>, all: bool },
 }
 
-/// What `eggpass eggpool` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EggpoolAction {
-    /// Configure a connection to EggPool.
     Setup {
-        /// The EggPool control endpoint.
         control: EggpoolControl,
-        /// The TLS server name expected by EggPool.
         server_name: String,
-        /// The CA certificate bundle to trust.
         ca: PathBuf,
-        /// An optional display label for this connection.
         label: Option<String>,
     },
-    /// Revoke the configured EggPool connection.
     Revoke,
 }
 
-/// The host and port of an EggPool control endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EggpoolControl {
-    /// Hostname or IP address (without IPv6 brackets).
     pub host: String,
-    /// TCP port.
     pub port: u16,
 }
 
-/// A parsed command line.
 #[derive(Debug, Clone)]
 pub struct Cli {
-    /// The subcommand to run.
     pub command: Command,
-    /// Override for the configuration file location.
     pub config_path: Option<PathBuf>,
-    /// Raise log verbosity.
     pub verbose: bool,
 }
 
-/// What the parser decided the user wants.
 #[derive(Debug)]
 pub enum ParseOutcome {
-    /// Run this command.
     Run(Cli),
-    /// Print this text and exit successfully.
     Help(String),
-    /// Print this version and exit successfully.
     Version(String),
 }
 
-/// A command line that could not be understood.
 #[derive(Debug)]
 pub struct UsageError {
-    /// A one-line explanation.
     pub message: String,
 }
 
@@ -188,12 +115,10 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-/// The program version.
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Parse command line arguments (excluding the program name).
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, UsageError> {
     let args: Vec<String> = args.into_iter().collect();
 
@@ -487,7 +412,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, Us
     }))
 }
 
-/// Reject any positional argument for a command that takes none.
 fn expect_no_args(name: &str, rest: &[String]) -> Result<(), UsageError> {
     if let Some(extra) = rest.first() {
         return Err(UsageError {
@@ -497,14 +421,12 @@ fn expect_no_args(name: &str, rest: &[String]) -> Result<(), UsageError> {
     Ok(())
 }
 
-/// Parse a provider id given on the command line.
 fn parse_provider(value: &str) -> Result<ProviderId, UsageError> {
     ProviderId::parse(value).ok_or_else(|| UsageError {
         message: format!("unknown provider `{value}` (expected \"xai\" or \"openai\")"),
     })
 }
 
-/// Parse a port number given on the command line.
 fn parse_port(value: &str) -> Result<u16, UsageError> {
     let port: u32 = value.parse().map_err(|_| UsageError {
         message: format!("invalid port `{value}` (expected a number between 1 and 65535)"),
@@ -517,10 +439,6 @@ fn parse_port(value: &str) -> Result<u16, UsageError> {
     Ok(port as u16)
 }
 
-/// Parse the arguments of `eggpass key`.
-///
-/// With no arguments at all the keys are listed, which is what the user most
-/// often wants to see.
 fn parse_key_action(rest: &[String]) -> Result<KeyAction, UsageError> {
     let Some(first) = rest.first() else {
         return Ok(KeyAction::List);
@@ -581,7 +499,6 @@ fn parse_key_action(rest: &[String]) -> Result<KeyAction, UsageError> {
     }
 }
 
-/// Parse the arguments of `eggpass probe`.
 fn parse_probe_action(
     rest: &[String],
     provider: Option<ProviderId>,
@@ -627,9 +544,7 @@ fn parse_probe_action(
                 }
             }
 
-            // Without a provider there is no origin to measure and no
-            // credential to measure it with, so this is a usage error rather
-            // than a guess at a default.
+            // Reject a missing provider instead of guessing an origin or credential.
             let Some(provider) = provider else {
                 return Err(UsageError {
                     message: "`eggpass probe media` requires `--provider` (xai or openai); \
@@ -668,7 +583,6 @@ fn parse_probe_action(
     }
 }
 
-/// Parse the arguments of `eggpass eggpool`.
 fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
     let mut revoke = false;
     let mut setup_flag_seen = false;
@@ -778,7 +692,6 @@ fn parse_eggpool_action(rest: &[String]) -> Result<EggpoolAction, UsageError> {
     })
 }
 
-/// Read a required option value in either `--option VALUE` or `--option=VALUE` form.
 fn option_value<'a>(
     rest: &'a [String],
     index: &mut usize,
@@ -808,7 +721,6 @@ fn option_value<'a>(
     Ok(value)
 }
 
-/// Parse and validate an EggPool `HOST:PORT` control endpoint.
 fn parse_eggpool_control(value: &str) -> Result<EggpoolControl, UsageError> {
     let invalid = || UsageError {
         message: format!("invalid EggPool control address `{value}` (expected HOST:PORT)"),
@@ -838,7 +750,6 @@ fn parse_eggpool_control(value: &str) -> Result<EggpoolControl, UsageError> {
     })
 }
 
-/// Parse the number of a key given on the command line.
 fn parse_key_number(value: &str) -> Result<u32, UsageError> {
     let number: u32 = value.parse().map_err(|_| UsageError {
         message: format!("invalid key number `{value}` (expected a number from 1 upwards)"),
@@ -851,7 +762,6 @@ fn parse_key_number(value: &str) -> Result<u32, UsageError> {
     Ok(number)
 }
 
-/// The top-level help text.
 pub fn global_help() -> String {
     format!(
         "eggpass {version} — a local, OpenAI-compatible proxy for Grok and ChatGPT\n\
@@ -887,7 +797,6 @@ pub fn global_help() -> String {
     )
 }
 
-/// Help text for a single command.
 pub fn command_help(name: &str) -> String {
     match name {
         "login" => "eggpass login [--device | --oauth]\n\n\

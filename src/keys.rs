@@ -1,18 +1,8 @@
-//! The client key store.
-//!
-//! `eggpass` issues the keys its clients use: `eggpass key add` mints one,
-//! shows it exactly once, and stores a salted SHA-256 hash of it — never the
-//! key itself. The store therefore cannot be read to impersonate a client,
-//! and it lives in a `0600` file inside a `0700` directory besides.
-//!
-//! The store has exactly one writer, the `eggpass key` command. The server
-//! only reads it, and re-reads it whenever the file changes underneath it, so
-//! adding or revoking a key takes effect on the next request without a
-//! restart.
-//!
-//! Keys are numbered. The number never changes and is never reused, so
-//! `eggpass key revoke 2` always means the same key, even after other keys
-//! have been revoked.
+//! `eggpass` issues client keys; each is shown exactly once. Only a salted
+//! SHA-256 hash is stored, never the key itself, so the store cannot be read
+//! to impersonate a client. It lives in a `0600` file inside a `0700` directory.
+//! The daemon reloads changes, so additions and revocations take effect on the
+//! next request. Key IDs are stable and never reused.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,7 +17,6 @@ use sha2::{Digest, Sha256};
 use crate::paths::restrict_permissions;
 use crate::timeutil;
 
-/// The marker every generated key starts with.
 pub const KEY_PREFIX: &str = "sk-eggpass-";
 
 /// How many characters of a key `eggpass key list` shows.
@@ -35,27 +24,18 @@ pub const KEY_PREFIX: &str = "sk-eggpass-";
 /// Enough to tell two keys apart in a list, not enough to use one.
 const VISIBLE_CHARS: usize = 20;
 
-/// Number of random bytes behind a key.
 const KEY_BYTES: usize = 24;
 
-/// Number of random bytes in a salt.
 const SALT_BYTES: usize = 16;
 
-/// Errors raised while reading or writing the key store.
 #[derive(Debug)]
 pub enum KeyError {
-    /// The file could not be read or written.
     Io {
-        /// The file involved.
         path: PathBuf,
-        /// The underlying error.
         source: std::io::Error,
     },
-    /// The file exists but does not hold keys we understand.
     Invalid {
-        /// The file involved.
         path: PathBuf,
-        /// What is wrong with it.
         message: String,
     },
 }
@@ -73,38 +53,27 @@ impl std::fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-/// One issued key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyEntry {
-    /// The number the key is revoked by.
     pub id: u32,
-    /// What the key is for, when the user said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// The visible part of the key.
     pub prefix: String,
-    /// The salt the hash was made with.
     pub salt: String,
-    /// The salted hash of the key.
     pub hash: String,
-    /// When the key was created, in seconds since the unix epoch.
     pub created_at: i64,
 }
 
 impl KeyEntry {
-    /// The label, or a placeholder when there is none.
     pub fn label_or_placeholder(&self) -> &str {
         self.label.as_deref().unwrap_or("(unlabelled)")
     }
 }
 
-/// The shape of the file on disk.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct KeyFile {
-    /// The number the next key gets.
     #[serde(default)]
     next_id: u32,
-    /// The keys themselves.
     #[serde(default)]
     keys: Vec<KeyEntry>,
 }
@@ -120,30 +89,21 @@ impl KeyFile {
     }
 }
 
-/// The fingerprint of the file, used to notice that it changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
-    /// The length of the file.
     len: u64,
-    /// When it was last modified.
     modified: Option<SystemTime>,
-    /// Which file it is.
-    ///
-    /// The store is written by renaming a temporary file over it, so the
-    /// inode changes on every write even when the length and the timestamp do
-    /// not.
+    /// Atomic rename changes the inode even when length and timestamp do not.
     #[cfg(unix)]
     inode: Option<u64>,
 }
 
-/// The store itself.
 #[derive(Debug)]
 pub struct KeyStore {
     path: PathBuf,
     state: Mutex<State>,
 }
 
-/// The part of the store that is guarded by the lock.
 #[derive(Debug)]
 struct State {
     file: KeyFile,
@@ -151,10 +111,7 @@ struct State {
 }
 
 impl KeyStore {
-    /// Open the store at a path.
-    ///
-    /// A file that does not exist is an empty store, not an error: the first
-    /// `eggpass key add` creates it.
+    /// A missing file is an empty store; `eggpass key add` creates it.
     pub fn open(path: impl Into<PathBuf>) -> Result<KeyStore, KeyError> {
         let path = path.into();
         let (file, stamp) = read_file(&path)?;
@@ -169,20 +126,16 @@ impl KeyStore {
         self.with_state(|state| state.file.keys.clone())
     }
 
-    /// Whether any key has been issued.
     pub fn is_empty(&self) -> bool {
         self.with_state(|state| state.file.keys.is_empty())
     }
 
-    /// How many keys have been issued.
     pub fn len(&self) -> usize {
         self.with_state(|state| state.file.keys.len())
     }
 
-    /// Mint a key.
-    ///
-    /// Returns the number it was given and the key itself. The key is shown
-    /// once and never stored: only its hash goes to disk.
+    /// Returns the assigned number and key. The key is shown once and never
+    /// stored; only its salted hash goes to disk.
     pub fn add(&self, label: Option<String>) -> Result<(u32, String), KeyError> {
         let mut state = self.lock();
         self.refresh(&mut state);
@@ -205,7 +158,6 @@ impl KeyStore {
         Ok((id, plain))
     }
 
-    /// Remove the key with this number.
     pub fn revoke(&self, id: u32) -> Result<KeyEntry, KeyError> {
         let mut state = self.lock();
         self.refresh(&mut state);
@@ -222,7 +174,6 @@ impl KeyStore {
         Ok(entry)
     }
 
-    /// Remove every key. Returns how many were removed.
     pub fn revoke_all(&self) -> Result<usize, KeyError> {
         let mut state = self.lock();
         self.refresh(&mut state);
@@ -233,8 +184,6 @@ impl KeyStore {
         Ok(removed)
     }
 
-    /// Whether this is one of our keys.
-    ///
     /// Every key is checked, and the answer is not decided early, so the time
     /// this takes does not depend on which key matched.
     pub fn verify(&self, presented: &str) -> bool {
@@ -248,21 +197,18 @@ impl KeyStore {
         })
     }
 
-    /// Lock the store, refresh it, and hand the state to a closure.
     fn with_state<R>(&self, action: impl FnOnce(&State) -> R) -> R {
         let mut state = self.lock();
         self.refresh(&mut state);
         action(&state)
     }
 
-    /// Take the lock, recovering from a poisoned lock.
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Re-read the file when it changed on disk.
     fn refresh(&self, state: &mut State) {
         let current = stamp_of(&self.path);
         if current == state.stamp {
@@ -275,10 +221,9 @@ impl KeyStore {
                 state.stamp = stamp;
             }
             Err(err) => {
-                // The file is unreadable or broken. Keep serving what we
-                // already have — failing closed would lock a running daemon
-                // out of its own keys — but say so, because a revocation the
-                // user believes happened is not in effect.
+                // The file is unreadable or broken. Keep serving the loaded
+                // set because failing closed locks out the daemon, but log that
+                // any requested revocation is not in effect.
                 crate::logging::warn(&format!(
                     "the key store at {} could not be read; still serving the keys loaded at startup: {err}",
                     self.path.display()
@@ -288,7 +233,6 @@ impl KeyStore {
         }
     }
 
-    /// Write the store out.
     fn write(&self, state: &mut State) -> Result<(), KeyError> {
         let text = serde_json::to_string_pretty(&state.file).map_err(|err| KeyError::Invalid {
             path: self.path.clone(),
@@ -301,10 +245,8 @@ impl KeyStore {
     }
 }
 
-/// Read the store from disk.
-///
-/// A missing file is an empty store. A broken file is an error: silently
-/// ignoring it would let a typo in the file hand out access.
+/// Missing files are empty; broken files are errors, because ignoring one
+/// could grant access.
 fn read_file(path: &Path) -> Result<(KeyFile, Option<Stamp>), KeyError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -327,7 +269,6 @@ fn read_file(path: &Path) -> Result<(KeyFile, Option<Stamp>), KeyError> {
     Ok((file, stamp_of(path)))
 }
 
-/// The fingerprint of a file.
 fn stamp_of(path: &Path) -> Option<Stamp> {
     let metadata = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
@@ -407,7 +348,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KeyError> {
     Ok(())
 }
 
-/// A fresh key.
 fn generate_key() -> String {
     format!(
         "{KEY_PREFIX}{}",
@@ -420,7 +360,6 @@ fn visible_prefix(key: &str) -> String {
     key.chars().take(VISIBLE_CHARS).collect()
 }
 
-/// Fill a buffer with cryptographically secure random bytes.
 fn random_bytes(length: usize) -> Vec<u8> {
     let mut buffer = vec![0u8; length];
     let mut rng = rand::rng();
@@ -436,7 +375,6 @@ fn hash_key(key: &str, salt: &str) -> String {
     hex(hasher.finalize())
 }
 
-/// A label that is not empty.
 fn normalise_label(label: Option<String>) -> Option<String> {
     let label = label?.trim().to_string();
     if label.is_empty() { None } else { Some(label) }
@@ -454,7 +392,6 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-/// Encode bytes as lower-case hex.
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     let mut out = String::with_capacity(bytes.as_ref().len() * 2);
     for byte in bytes.as_ref() {
@@ -464,7 +401,6 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
     out
 }
 
-/// Decode lower-case hex.
 fn unhex(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -615,12 +551,11 @@ mod tests {
         let (_, plain) = store.add(None).unwrap();
         assert!(store.verify(&plain));
 
-        // The file changes underneath the store, and the re-read fails.
         std::fs::write(&path, "{not json").unwrap();
 
-        // Failing closed would lock a running daemon out of its own keys, so
-        // the previously loaded set stays in service — and the refresh logs a
-        // warning so the fail-open is visible.
+        // Failing closed would lock the daemon out of its own keys, so the
+        // loaded set stays in service. The refresh logs a warning to expose
+        // this fail-open behavior.
         assert!(store.verify(&plain), "the loaded key stopped working");
     }
 

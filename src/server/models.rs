@@ -1,8 +1,4 @@
-//! The model catalogue.
-//!
-//! The catalogue merges live, normalized lists from signed-in providers.
-//! Provider availability and normalization can limit which models appear.
-//! There is no compiled-in list; IDs absent from the merged list return `404`.
+//! Merged live catalogue from signed-in providers; there is no built-in model list.
 
 use serde_json::{Value, json};
 
@@ -17,7 +13,6 @@ pub fn list(_request: &Request, context: &ServerContext) -> Response {
 
     match merged {
         Ok(Some(catalogue)) => Response::json(200, catalogue.to_string()),
-        // Nothing is signed in, so there is no catalogue to show.
         Ok(None) => Response::json(200, json!({ "object": "list", "data": [] }).to_string()),
         Err(err) => openai_error(502, &err, "server_error"),
     }
@@ -56,22 +51,18 @@ pub fn single(_request: &Request, context: &ServerContext, id: &str) -> Response
     }
 }
 
-/// The merged catalogue of every signed-in provider.
 ///
 /// `Ok(None)` means no provider is signed in.
 fn merged_catalogue(context: &ServerContext) -> Result<Option<Value>, String> {
     let mut models: Vec<Value> = Vec::new();
     let mut any = false;
 
-    // ProviderId::all is the stable public precedence order. If two
-    // providers advertise the same model id, the first provider in this list
-    // wins regardless of HashMap iteration order.
+    // ProviderId::all is stable precedence; for duplicate IDs, the first provider wins.
     for provider in ProviderId::all() {
         let Some(handle) = context.providers.get(&provider) else {
             continue;
         };
 
-        // A provider we are not signed in to contributes nothing.
         match handle.tokens.current() {
             Ok(Some(_)) => {}
             _ => continue,
@@ -107,7 +98,6 @@ fn merged_catalogue(context: &ServerContext) -> Result<Option<Value>, String> {
 
         any = true;
         for model in data {
-            // A model two providers both serve is listed once.
             let id = model.get("id").and_then(Value::as_str).unwrap_or_default();
             if models
                 .iter()
