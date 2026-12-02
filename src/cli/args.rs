@@ -21,6 +21,10 @@ pub enum Command {
         provider: Option<ProviderId>,
     },
     Status,
+    Models {
+        provider: Option<ProviderId>,
+        json: bool,
+    },
     Usage {
         provider: Option<ProviderId>,
         json: bool,
@@ -267,6 +271,24 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<ParseOutcome, Us
         "status" => {
             expect_no_args(&name, &rest)?;
             Command::Status
+        }
+        "models" => {
+            let mut json = false;
+            for arg in &rest {
+                if arg == "--json" {
+                    json = true;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Err(UsageError {
+                        message: format!("unknown option `{arg}` for `eggpass models`"),
+                    });
+                }
+                return Err(UsageError {
+                    message: format!("`eggpass models` takes no arguments (got `{arg}`)"),
+                });
+            }
+            Command::Models { provider, json }
         }
         "usage" => {
             let mut json = false;
@@ -774,6 +796,7 @@ pub fn global_help() -> String {
              logout      Revoke and remove stored credentials\n    \
              refresh     Force-refresh a provider's stored credentials\n    \
              status      Show account and daemon state\n    \
+             models      Show the models the signed-in providers publish\n    \
              usage       Show how much of the subscription allowance remains\n    \
              run         Start the server as a background daemon\n    \
              stop        Stop the running daemon\n    \
@@ -812,6 +835,15 @@ pub fn command_help(name: &str) -> String {
             .to_string(),
         "refresh" => "eggpass refresh [--provider ID]\n\nForce-refresh stored credentials without sending an inference request.\nWithout --provider, choose from signed-in providers.\n".to_string(),
         "status" => "eggpass status\n\nShow account state and daemon state.\n".to_string(),
+        "models" => {
+            "eggpass models [--json]\n\n\
+            Show every model the signed-in providers publish, grouped by\n\
+            provider. Each provider is asked on this run, so a model that was\n\
+            just published appears without waiting for the daemon. Without\n\
+            --provider every enabled provider you are signed in to is asked.\n\n\
+             --json   Print the merged OpenAI model list instead of the grouping\n"
+                .to_string()
+        }
         "usage" => {
             "eggpass usage [--json]\n\n\
             Show how much of the subscription allowance remains. Each provider\n\
@@ -1237,6 +1269,56 @@ mod tests {
     #[test]
     fn the_usage_command_has_its_own_help() {
         let ParseOutcome::Help(text) = parse_args(&["usage", "--help"]).unwrap() else {
+            panic!("expected help")
+        };
+        assert!(text.contains("--json"), "{text}");
+    }
+
+    #[test]
+    fn models_parses_with_and_without_json() {
+        assert!(matches!(
+            parse_args(&["models"]).unwrap(),
+            ParseOutcome::Run(Cli {
+                command: Command::Models {
+                    provider: None,
+                    json: false
+                },
+                ..
+            })
+        ));
+
+        let ParseOutcome::Run(cli) = parse_args(&["models", "--json"]).unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Models {
+                provider: None,
+                json: true
+            }
+        );
+
+        assert!(parse_args(&["models", "extra"]).is_err());
+        assert!(parse_args(&["models", "--nope"]).is_err());
+    }
+
+    #[test]
+    fn models_takes_a_provider_and_has_its_own_help() {
+        let ParseOutcome::Run(cli) = parse_args(&["--provider", "xai", "models"]).unwrap() else {
+            panic!("expected a command")
+        };
+        assert_eq!(
+            cli.command,
+            Command::Models {
+                provider: Some(ProviderId::Xai),
+                json: false
+            }
+        );
+
+        assert!(
+            global_help().contains("models      Show the models the signed-in providers publish")
+        );
+        let ParseOutcome::Help(text) = parse_args(&["models", "--help"]).unwrap() else {
             panic!("expected help")
         };
         assert!(text.contains("--json"), "{text}");

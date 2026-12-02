@@ -53,6 +53,9 @@ pub const DEFAULT_MAX_UPSTREAM_REQUESTS: usize = 64;
 pub struct ProviderHandle {
     pub spec: ProviderSpec,
     pub upstream: UpstreamClient,
+    /// Shorter deadlines for the catalogue routes, so a stalled provider cannot
+    /// hold that provider's cache slot for the configured request timeout.
+    pub catalogue_upstream: UpstreamClient,
     pub tokens: Arc<TokenManager>,
 }
 
@@ -82,6 +85,8 @@ pub struct ServerContext {
     /// Process-local last-inference status, reported by `eggpass usage` when a provider has no quota endpoint.
     pub inferences: Arc<crate::inference::InferenceState>,
     pub usage_cache: Arc<usage::UsageCache>,
+    /// Process-local model catalogues, one entry per provider.
+    pub catalogue_cache: models::CatalogueCache,
 }
 
 impl ServerContext {
@@ -665,6 +670,7 @@ mod authorisation_tests {
             usage_cache: Arc::new(usage::UsageCache::new(Vec::new(), |_| {
                 unreachable!("no providers")
             })),
+            catalogue_cache: models::CatalogueCache::new(),
         }
     }
 
@@ -1028,6 +1034,7 @@ mod authorisation_tests {
             usage_cache: Arc::new(usage::UsageCache::new(Vec::new(), |_| {
                 unreachable!("no providers")
             })),
+            catalogue_cache: models::CatalogueCache::new(),
         };
 
         assert!(context.take_upstream_slot());

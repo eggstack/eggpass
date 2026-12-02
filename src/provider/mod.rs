@@ -430,6 +430,28 @@ pub fn catalogue_ids(kind: CatalogueKind, body: &[u8]) -> Vec<String> {
     }
 }
 
+/// Merge per-provider model arrays into the OpenAI list object.
+///
+/// The order of `catalogues` is the provider precedence: for a duplicate id the
+/// first provider wins, so callers pass `ProviderId::all` order.
+pub fn merge_catalogues(catalogues: &[(ProviderId, Vec<Value>)]) -> Value {
+    let mut models: Vec<Value> = Vec::new();
+    for (_, entries) in catalogues {
+        for model in entries {
+            let id = model.get("id").and_then(Value::as_str).unwrap_or_default();
+            if models
+                .iter()
+                .any(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+            {
+                continue;
+            }
+            models.push(model.clone());
+        }
+    }
+
+    serde_json::json!({ "object": "list", "data": models })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +734,57 @@ mod tests {
     fn an_unparsable_catalogue_is_left_alone() {
         let body = b"not json";
         assert_eq!(normalize_catalogue(CatalogueKind::DataArray, body), body);
+    }
+
+    #[test]
+    fn merging_gives_the_first_provider_precedence_on_a_duplicate() {
+        let merged = merge_catalogues(&[
+            (
+                ProviderId::Xai,
+                vec![
+                    serde_json::json!({"id": "shared", "owned_by": "xai"}),
+                    serde_json::json!({"id": "grok-4.7"}),
+                ],
+            ),
+            (
+                ProviderId::OpenAi,
+                vec![
+                    serde_json::json!({"id": "shared", "owned_by": "openai"}),
+                    serde_json::json!({"id": "gpt-6.1-sol"}),
+                ],
+            ),
+        ]);
+
+        assert_eq!(merged["object"], "list");
+        let data = merged["data"].as_array().expect("data array");
+        let ids: Vec<&str> = data
+            .iter()
+            .map(|model| model["id"].as_str().expect("model id"))
+            .collect();
+        assert_eq!(ids, vec!["shared", "grok-4.7", "gpt-6.1-sol"]);
+        assert_eq!(data[0]["owned_by"], "xai");
+    }
+
+    #[test]
+    fn merging_nothing_produces_an_empty_list() {
+        let merged = merge_catalogues(&[]);
+        assert_eq!(merged["object"], "list");
+        assert_eq!(merged["data"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn merging_keeps_every_model_the_providers_publish() {
+        let merged = merge_catalogues(&[
+            (ProviderId::Xai, vec![serde_json::json!({"id": "grok-4.7"})]),
+            (
+                ProviderId::OpenAi,
+                vec![
+                    serde_json::json!({"id": "gpt-6.1-sol"}),
+                    serde_json::json!({"id": "gpt-6.1-sol-mini"}),
+                ],
+            ),
+        ]);
+
+        assert_eq!(merged["data"].as_array().map(Vec::len), Some(3));
     }
 }

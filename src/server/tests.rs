@@ -207,6 +207,8 @@ struct Harness {
     inferences: Arc<crate::inference::InferenceState>,
     provider: ProviderId,
     usage_calls: Arc<AtomicUsize>,
+    /// The stored credential of the first fixture, for the logout case.
+    credential: std::path::PathBuf,
     _directory: tempfile::TempDir,
 }
 
@@ -299,6 +301,18 @@ fn harness_with_specs(
     api_key: &str,
     fixtures: Vec<(&Stub, ProviderSpec, Option<&str>)>,
 ) -> Harness {
+    harness_with_catalogue(
+        api_key,
+        fixtures,
+        crate::server::models::CatalogueCache::new(),
+    )
+}
+
+fn harness_with_catalogue(
+    api_key: &str,
+    fixtures: Vec<(&Stub, ProviderSpec, Option<&str>)>,
+    catalogue_cache: crate::server::models::CatalogueCache,
+) -> Harness {
     assert!(
         !fixtures.is_empty(),
         "at least one provider fixture is required"
@@ -309,6 +323,7 @@ fn harness_with_specs(
 
     let mut providers = HashMap::new();
     let mut provider_ids = Vec::new();
+    let mut credential: Option<std::path::PathBuf> = None;
     let mut usage_sources: HashMap<ProviderId, (Arc<TokenManager>, String)> = HashMap::new();
     for (stub, spec, access_token) in fixtures {
         if let Some(access_token) = access_token {
@@ -333,11 +348,16 @@ fn harness_with_specs(
         }
 
         let upstream = UpstreamClient::new(&spec);
+        let catalogue_upstream =
+            UpstreamClient::with_timeouts(&spec, crate::server::models::CATALOGUE_TIMEOUTS);
         let client = OAuthClient::for_provider(&spec, "client");
         let tokens = Arc::new(TokenManager::new(
             paths.credential_file(spec.id.as_str()),
             client,
         ));
+        if credential.is_none() {
+            credential = Some(paths.credential_file(spec.id.as_str()));
+        }
         provider_ids.push(spec.id);
         usage_sources.insert(spec.id, (Arc::clone(&tokens), stub.base_url()));
         providers.insert(
@@ -345,6 +365,7 @@ fn harness_with_specs(
             ProviderHandle {
                 spec,
                 upstream,
+                catalogue_upstream,
                 tokens,
             },
         );
@@ -395,6 +416,7 @@ fn harness_with_specs(
         max_upstream_requests: crate::server::DEFAULT_MAX_UPSTREAM_REQUESTS,
         inferences: Arc::clone(&inferences),
         usage_cache,
+        catalogue_cache,
     });
 
     let running = Arc::clone(&server);
@@ -407,6 +429,7 @@ fn harness_with_specs(
         inferences,
         provider: default_provider,
         usage_calls,
+        credential: credential.expect("the fixture has a provider"),
         _directory: directory,
     }
 }
@@ -938,6 +961,186 @@ fn the_model_list_comes_from_the_upstream() {
     assert_eq!(ids, vec!["grok-4.7"]);
 }
 
+/// A stub that answers `/v1/models` once and fails afterwards.
+fn one_good_answer_then_503() -> (Stub, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let stub = Stub::start(move |request| {
+        if request.path != "/v1/models" {
+            return Reply::json(404, "{}");
+        }
+        if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Reply::json(200, r#"{"data":[{"id":"grok-4.7","object":"model"}]}"#)
+        } else {
+            Reply::json(503, "{}")
+        }
+    });
+    (stub, calls)
+}
+
+#[test]
+fn a_repeated_model_list_is_served_from_the_cache() {
+    let stub = Stub::start(|request| {
+        if request.path == "/v1/models" {
+            Reply::json(
+                200,
+                r#"{"object":"list","data":[{"id":"grok-4.7","object":"model"}]}"#,
+            )
+        } else {
+            Reply::json(404, "{}")
+        }
+    });
+    let harness = harness(&stub, "secret-key", "grok-token");
+
+    let http = agent();
+    for _ in 0..3 {
+        let response = http
+            .get(harness.url("/v1/models"))
+            .header("Authorization", "Bearer secret-key")
+            .call()
+            .expect("the proxy answers");
+        assert_eq!(response.status().as_u16(), 200);
+    }
+
+    assert_eq!(stub.requests().len(), 1);
+}
+
+#[test]
+fn a_single_model_lookup_shares_the_model_list_cache() {
+    let stub = Stub::start(|request| {
+        if request.path == "/v1/models" {
+            Reply::json(200, r#"{"data":[{"id":"grok-4.7","object":"model"}]}"#)
+        } else {
+            Reply::json(404, "{}")
+        }
+    });
+    let harness = harness(&stub, "secret-key", "grok-token");
+
+    let http = agent();
+    let single = http
+        .get(harness.url("/v1/models/grok-4.7"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+    assert_eq!(single.status().as_u16(), 200);
+
+    let list = http
+        .get(harness.url("/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+    assert_eq!(list.status().as_u16(), 200);
+
+    assert_eq!(stub.requests().len(), 1);
+}
+
+#[test]
+fn a_failed_refresh_serves_the_last_good_model_list() {
+    let (stub, calls) = one_good_answer_then_503();
+    let cache = crate::server::models::CatalogueCache::with_policy(Duration::ZERO, Duration::ZERO);
+    let harness = harness_with_catalogue(
+        "secret-key",
+        vec![(&stub, stub_spec(&stub), Some("grok-token"))],
+        cache,
+    );
+
+    let http = agent();
+    let fresh = http
+        .get(harness.url("/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+    assert_eq!(fresh.status().as_u16(), 200);
+
+    let stale = http
+        .get(harness.url("/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+    assert_eq!(stale.status().as_u16(), 200);
+    let body = read_json_body(stale);
+    assert_eq!(body["data"][0]["id"], "grok-4.7");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_provider_that_never_answered_is_retried_once_per_interval() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let stub = Stub::start(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::json(503, "{}")
+    });
+    let cache =
+        crate::server::models::CatalogueCache::with_policy(Duration::ZERO, Duration::from_secs(30));
+    let harness = harness_with_catalogue(
+        "secret-key",
+        vec![(&stub, stub_spec(&stub), Some("grok-token"))],
+        cache,
+    );
+
+    let http = agent();
+    for _ in 0..2 {
+        let response = http
+            .get(harness.url("/v1/models"))
+            .header("Authorization", "Bearer secret-key")
+            .call()
+            .expect("the proxy answers");
+        assert_eq!(response.status().as_u16(), 502);
+    }
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_signed_out_provider_returns_an_empty_list_without_an_upstream_call() {
+    let stub = Stub::start(|_| Reply::json(200, r#"{"data":[{"id":"grok-4.7"}]}"#));
+    let harness = harness_with_specs("secret-key", vec![(&stub, stub_spec(&stub), None)]);
+
+    let response = agent()
+        .get(harness.url("/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+
+    assert_eq!(response.status().as_u16(), 200);
+    let body = read_json_body(response);
+    assert_eq!(body["data"].as_array().map(Vec::len), Some(0));
+    assert_eq!(stub.requests().len(), 0);
+}
+
+#[test]
+fn logging_out_drops_the_cached_model_list_on_the_next_request() {
+    let stub = Stub::start(|request| {
+        if request.path == "/v1/models" {
+            Reply::json(200, r#"{"data":[{"id":"grok-4.7","object":"model"}]}"#)
+        } else {
+            Reply::json(404, "{}")
+        }
+    });
+    let harness = harness(&stub, "secret-key", "grok-token");
+    let http = agent();
+
+    let first = http
+        .get(harness.url("/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+    assert_eq!(first.status().as_u16(), 200);
+
+    std::fs::remove_file(&harness.credential).expect("the credential file is removed");
+
+    let second = http
+        .get(harness.url("/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .call()
+        .expect("the proxy answers");
+    assert_eq!(second.status().as_u16(), 200);
+    let body = read_json_body(second);
+    assert_eq!(body["data"].as_array().map(Vec::len), Some(0));
+    assert_eq!(stub.requests().len(), 1);
+}
+
 #[test]
 fn reasoning_levels_are_visible_on_merged_and_single_model_routes() {
     let xai_stub = Stub::start(|request| {
@@ -1243,15 +1446,23 @@ fn a_path_without_the_v1_prefix_also_works() {
 
 #[test]
 fn keep_alive_connections_serve_more_than_one_request() {
-    let stub = Stub::start(|_| Reply::json(200, r#"{"ok":true}"#));
+    // The catalogue routes are cached, so reuse the connection with requests
+    // that each reach the upstream.
+    let stub = Stub::start(|_| {
+        Reply::json(
+            200,
+            r#"{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi there"},"finish_reason":"stop"}]}"#,
+        )
+    });
     let harness = harness(&stub, "secret-key", "grok-token");
 
     let agent = agent();
     for _ in 0..3 {
         let response = agent
-            .get(harness.url("/v1/models"))
+            .post(harness.url("/v1/chat/completions"))
             .header("Authorization", "Bearer secret-key")
-            .call()
+            .header("Content-Type", "application/json")
+            .send(chat_body().to_string())
             .expect("the proxy answers");
         assert_eq!(response.status().as_u16(), 200);
     }

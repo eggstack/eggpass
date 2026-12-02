@@ -1,5 +1,5 @@
 //! One upstream client per provider uses its specification for URLs and headers.
-//! Model lists are fetched live from signed-in providers for each `GET /v1/models`.
+//! Model lists come from signed-in providers and are cached by the daemon.
 
 use std::io::Read;
 use std::time::Duration;

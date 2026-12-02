@@ -44,8 +44,11 @@ exposing the API directly.
 buffering. Provider response time also affects when the first chunk arrives.
 
 **A request returns `model_not_found`:** Fetch `GET /v1/models` with your key
-and choose an ID from the response. Catalogues are fetched live, and a provider
-may omit models that are unavailable or filtered during normalization.
+and choose an ID from the response, or run `eggpass models` to see every model
+the providers publish. Catalogues are cached in the daemon for five minutes per
+provider, so a newly published model can take up to five minutes to appear;
+`eggpass models` asks the providers directly. A provider may also omit models
+that are unavailable or filtered during normalization.
 
 **A client shows no reasoning levels:** Check whether the model entry in
 `GET /v1/models` lists them, and whether the client reads those fields.

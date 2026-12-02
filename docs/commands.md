@@ -28,7 +28,7 @@ network interface.
 | Option | Meaning |
 | --- | --- |
 | `--config <PATH>` | Use a different TOML config file for this command. Other eggpass files stay in the usual data directory. |
-| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, or `usage`. |
+| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, `models`, or `usage`. |
 | `--verbose`, `-v` | Enable debug logging. |
 | `--help`, `-h` | Show help. |
 | `--version`, `-V` | Show the version. |
@@ -97,6 +97,39 @@ running, and the configured authentication state. It may contact signed-in
 providers to count available models. It never prints API keys or OAuth tokens.
 
 **Exit code:** `0` if the command completes.
+
+## `models`
+
+```sh
+eggpass models                        # every enabled provider you are signed in to
+eggpass models --provider xai         # one provider
+eggpass models --json                 # the merged OpenAI model list
+```
+
+Prints every model the signed-in providers publish, grouped under a provider
+heading. A model published by both providers is listed under both, because the
+grouped output does not merge them.
+
+```text
+x.ai
+  grok-4.7  context 500000  effort low, high
+ChatGPT
+  gpt-6.1-sol  context 500000  effort low, high
+```
+
+Only fields the provider published are shown; context size and reasoning levels
+are never inferred. Each provider is asked directly on this run, so a model that
+was just published appears without waiting for the daemon or restarting it. The
+command does not use the daemon's cache, does not need the daemon to run, and
+never reads the usage credential.
+
+`--json` prints the merged `{"object":"list","data":[...]}` document that
+`GET /v1/models` returns, pretty printed. As on that route, the first provider
+in display order wins a duplicate model ID.
+
+**Exit codes:** `0` if at least one model was printed, `1` if nothing was
+printed, either because every signed-in provider failed or because none
+published a model, and `2` if no provider is signed in.
 
 ## `usage`
 

@@ -145,6 +145,7 @@ fn dispatch(context: &Context) -> Result<(), CommandError> {
         Command::Logout { provider } => commands::login::logout(context, *provider),
         Command::Refresh { provider } => commands::refresh::refresh(context, *provider),
         Command::Status => commands::status::status(context),
+        Command::Models { provider, json } => commands::models::models(context, *provider, *json),
         Command::Usage { provider, json } => commands::usage::usage(context, *provider, *json),
         Command::Probe { action } => commands::probe::probe(context, action),
         Command::Run { foreground } => commands::run::run(context, *foreground),

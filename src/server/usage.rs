@@ -672,6 +672,7 @@ mod tests {
             max_upstream_requests: crate::server::DEFAULT_MAX_UPSTREAM_REQUESTS,
             inferences: Arc::new(crate::inference::InferenceState::new()),
             usage_cache: Arc::new(cache),
+            catalogue_cache: crate::server::models::CatalogueCache::new(),
         };
         (context, directory)
     }

@@ -145,7 +145,8 @@ pub fn usage(
     usage_exit_result(&entries)
 }
 
-fn selected_provider_ids(
+/// The providers this run covers, in display order.
+pub(super) fn selected_provider_ids(
     requested: Option<ProviderId>,
     config: &crate::config::Config,
 ) -> Result<Vec<ProviderId>, CommandError> {

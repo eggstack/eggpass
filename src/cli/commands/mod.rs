@@ -4,6 +4,7 @@ pub mod eggpool;
 pub mod host;
 pub mod key;
 pub mod login;
+pub mod models;
 pub mod port;
 pub mod probe;
 pub mod refresh;
