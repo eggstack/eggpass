@@ -16,6 +16,23 @@ use super::usage::selected_provider_ids;
 /// One provider's answer for this run, or why it could not answer.
 type Fetched = (ProviderId, Result<Vec<Value>, String>);
 
+/// Column labels, printed once per group rather than once per model.
+const MODEL_HEADER: &str = "MODEL";
+const CONTEXT_HEADER: &str = "CTX";
+const EFFORTS_HEADER: &str = "EFFORTS";
+
+/// The published reasoning levels in the order providers escalate them. Used
+/// only to recognise a run of consecutive levels; a level outside this list is
+/// printed exactly as the provider published it.
+const EFFORT_LADDER: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// One model line before it is padded into columns.
+struct Row {
+    id: String,
+    context: Option<String>,
+    efforts: Option<String>,
+}
+
 pub fn models(
     context: &Context,
     provider: Option<ProviderId>,
@@ -122,35 +139,81 @@ fn render_json(results: &[Fetched]) -> String {
 
 /// Group by provider. A duplicate model is shown under both, which the merged
 /// route cannot do because it keeps only the first.
+///
+/// Columns are labelled once per group and sized across every group, so the
+/// blocks line up and no field name is repeated on each line.
 fn render(results: &[Fetched]) -> String {
+    let groups: Vec<(&str, Vec<Row>)> = results
+        .iter()
+        .filter_map(|(provider, result)| {
+            let models = result.as_ref().ok()?;
+            if models.is_empty() {
+                return None;
+            }
+
+            let rows = models
+                .iter()
+                .map(|model| Row {
+                    id: model_id(model).unwrap_or("(unnamed)").to_string(),
+                    context: context_length(model).map(compact_context),
+                    efforts: efforts(model),
+                })
+                .collect();
+
+            Some((provider.display_name(), rows))
+        })
+        .collect();
+
+    let all: Vec<&Row> = groups.iter().flat_map(|(_, rows)| rows.iter()).collect();
+
+    let id_width = all
+        .iter()
+        .map(|row| row.id.len())
+        .max()
+        .unwrap_or(0)
+        .max(MODEL_HEADER.len());
+    let context_width = all
+        .iter()
+        .filter_map(|row| row.context.as_deref().map(str::len))
+        .max()
+        .unwrap_or(0);
+    let show_efforts = all.iter().any(|row| row.efforts.is_some());
+
     let mut output = String::new();
 
-    for (provider, result) in results {
-        let Ok(models) = result else { continue };
-        if models.is_empty() {
-            continue;
-        }
+    for (provider, rows) in &groups {
         if !output.is_empty() {
             output.push('\n');
         }
+        output.push_str(&format!(
+            "{provider}  {count} {model}\n",
+            count = rows.len(),
+            model = if rows.len() == 1 { "model" } else { "models" },
+        ));
 
-        output.push_str(provider.display_name());
-        output.push('\n');
-
-        let width = models
-            .iter()
-            .filter_map(|model| model_id(model).map(str::len))
-            .max()
-            .unwrap_or(0);
-
-        for model in models {
-            let id = model_id(model).unwrap_or("(unnamed)");
-            let mut line = format!("  {id:width$}");
-            if let Some(context) = context_length(model) {
-                line.push_str(&format!("  context {context}"));
+        if context_width > 0 || show_efforts {
+            output.push_str(&format!("{:<width$}", MODEL_HEADER, width = id_width));
+            if context_width > 0 {
+                output.push_str(&context_cell(CONTEXT_HEADER, context_width));
             }
-            if let Some(efforts) = efforts(model) {
-                line.push_str(&format!("  effort {efforts}"));
+            if show_efforts {
+                output.push_str("  ");
+                output.push_str(EFFORTS_HEADER);
+            }
+            output.push('\n');
+        }
+
+        for row in rows {
+            let mut line = format!("{:<width$}", row.id, width = id_width);
+            if context_width > 0 {
+                line.push_str(&context_cell(
+                    row.context.as_deref().unwrap_or(""),
+                    context_width,
+                ));
+            }
+            if let Some(levels) = &row.efforts {
+                line.push_str("  ");
+                line.push_str(levels);
             }
             output.push_str(line.trim_end());
             output.push('\n');
@@ -158,6 +221,11 @@ fn render(results: &[Fetched]) -> String {
     }
 
     output
+}
+
+/// A context cell, right aligned so the digits line up under a short header.
+fn context_cell(value: &str, width: usize) -> String {
+    format!("  {:>width$}", value, width = width)
 }
 
 fn model_id(model: &Value) -> Option<&str> {
@@ -177,6 +245,18 @@ fn context_length(model: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+/// A published context size, shortened only when it converts exactly, so the
+/// number on screen is never rounded.
+fn compact_context(value: u64) -> String {
+    if value.is_multiple_of(1_000_000) {
+        format!("{}M", value / 1_000_000)
+    } else if value.is_multiple_of(1_000) {
+        format!("{}k", value / 1_000)
+    } else {
+        value.to_string()
+    }
+}
+
 /// Published reasoning levels; never inferred from a default.
 fn efforts(model: &Value) -> Option<String> {
     let levels = model
@@ -187,7 +267,32 @@ fn efforts(model: &Value) -> Option<String> {
     if levels.is_empty() {
         return None;
     }
-    Some(levels.join(", "))
+    Some(compact_levels(&levels))
+}
+
+/// Collapse a run of three or more consecutive levels to `low..xhigh`. Any
+/// other set is listed in full, so a range never claims a level the provider
+/// did not publish.
+fn compact_levels(levels: &[&str]) -> String {
+    if levels.len() >= 3 && consecutive(levels) {
+        return format!("{}..{}", levels[0], levels[levels.len() - 1]);
+    }
+    levels.join(",")
+}
+
+/// Every level names a rung of the ladder and each rung follows the one before.
+fn consecutive(levels: &[&str]) -> bool {
+    let mut previous: Option<usize> = None;
+    for level in levels {
+        let Some(position) = EFFORT_LADDER.iter().position(|known| known == level) else {
+            return false;
+        };
+        if matches!(previous, Some(before) if position != before + 1) {
+            return false;
+        }
+        previous = Some(position);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -225,49 +330,73 @@ mod tests {
 
     #[test]
     fn the_text_output_groups_models_under_each_provider() {
-        let output = render(&fetched());
-        let mut lines = output.lines();
+        let expected = "\
+x.ai  2 models
+MODEL          CTX  EFFORTS
+grok-4.7      500k  low,high
+shared-model  200k  xai-level
 
-        assert_eq!(lines.next(), Some("x.ai"));
-        assert!(
-            lines
-                .next()
-                .expect("a model line")
-                .starts_with("  grok-4.7")
-        );
-        assert!(
-            lines
-                .next()
-                .expect("a model line")
-                .starts_with("  shared-model")
-        );
-        assert_eq!(lines.next(), Some(""));
-        assert_eq!(lines.next(), Some("ChatGPT"));
-        assert!(
-            lines
-                .next()
-                .expect("a model line")
-                .starts_with("  gpt-6.1-sol")
-        );
-        assert_eq!(
-            lines.next(),
-            Some("  shared-model  context 200000  effort openai-level")
-        );
+ChatGPT  2 models
+MODEL          CTX  EFFORTS
+gpt-6.1-sol   500k  low,high
+shared-model  200k  openai-level
+";
+
+        assert_eq!(render(&fetched()), expected);
     }
 
     #[test]
-    fn text_output_reports_the_published_context_and_efforts() {
-        let output = render(&fetched());
-        assert!(
-            output.contains("  grok-4.7      context 500000  effort low, high"),
-            "{output}"
+    fn both_groups_share_one_column_layout() {
+        let results = vec![
+            (
+                ProviderId::Xai,
+                Ok(vec![model("grok-4.20-0309-non-reasoning", 1_000_000, &[])]),
+            ),
+            (ProviderId::OpenAi, Ok(vec![model("gpt-6", 500_000, &[])])),
+        ];
+
+        let output = render(&results);
+        let headers: Vec<&str> = output
+            .lines()
+            .filter(|line| line.starts_with(MODEL_HEADER))
+            .collect();
+
+        assert_eq!(headers.len(), 2, "{headers:?}");
+        assert_eq!(headers[0], headers[1], "the columns drifted between groups");
+    }
+
+    #[test]
+    fn a_context_size_is_shortened_only_when_it_converts_exactly() {
+        assert_eq!(compact_context(1_000_000), "1M");
+        assert_eq!(compact_context(500_000), "500k");
+        assert_eq!(compact_context(272_000), "272k");
+        assert_eq!(compact_context(16_000), "16k");
+        assert_eq!(compact_context(131_072), "131072");
+        assert_eq!(compact_context(999), "999");
+    }
+
+    #[test]
+    fn a_run_of_consecutive_efforts_becomes_a_range() {
+        assert_eq!(
+            compact_levels(&["low", "medium", "high", "xhigh"]),
+            "low..xhigh"
         );
+        assert_eq!(compact_levels(&["none", "low", "medium"]), "none..medium");
+        // Two levels stay listed, and a gap stops the range.
+        assert_eq!(compact_levels(&["low", "high"]), "low,high");
+        assert_eq!(
+            compact_levels(&["low", "medium", "high", "max"]),
+            "low,medium,high,max"
+        );
+        // The published order decides, so an unsorted or unknown set is kept.
+        assert_eq!(compact_levels(&["xhigh", "low"]), "xhigh,low");
+        assert_eq!(compact_levels(&["made-up"]), "made-up");
     }
 
     #[test]
     fn text_output_omits_metadata_the_provider_did_not_publish() {
         let results = vec![(ProviderId::Xai, Ok(vec![json!({ "id": "grok-bare" })]))];
-        assert_eq!(render(&results), "x.ai\n  grok-bare\n");
+        assert_eq!(render(&results), "x.ai  1 model\ngrok-bare\n");
     }
 
     #[test]

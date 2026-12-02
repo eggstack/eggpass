@@ -107,21 +107,32 @@ eggpass models --json                 # the merged OpenAI model list
 ```
 
 Prints every model the signed-in providers publish, grouped under a provider
-heading. A model published by both providers is listed under both, because the
-grouped output does not merge them.
+heading with a count. A model published by both providers is listed under both,
+because the grouped output does not merge them.
 
 ```text
-x.ai
-  grok-4.7  context 500000  effort low, high
-ChatGPT
-  gpt-6.1-sol  context 500000  effort low, high
+x.ai  2 models
+MODEL         CTX  EFFORTS
+grok-4.7     500k  low..xhigh
+grok-4.3       1M  none..xhigh
+
+ChatGPT  2 models
+MODEL         CTX  EFFORTS
+gpt-6.1-sol  500k  low..ultra
+gpt-6-luna   272k  low..max
 ```
 
-Only fields the provider published are shown; context size and reasoning levels
-are never inferred. Each provider is asked directly on this run, so a model that
-was just published appears without waiting for the daemon or restarting it. The
-command does not use the daemon's cache, does not need the daemon to run, and
-never reads the usage credential.
+`CTX` is the published context window and `EFFORTS` the reasoning levels the
+model accepts. A context size is shortened only when it converts exactly, so
+`1000000` prints as `1M` while `131072` stays `131072`. Levels that run in order
+print as a range, as in `low..xhigh`.
+
+Only fields the provider published are shown, so a model with no published
+context or effort shows only its id, and no level is ever inferred. Each
+provider is asked directly on this run, so a model that was just published
+appears without waiting for the daemon or restarting it. The command does not
+use the daemon's cache, does not need the daemon to run, and never reads the
+usage credential.
 
 `--json` prints the merged `{"object":"list","data":[...]}` document that
 `GET /v1/models` returns, pretty printed. As on that route, the first provider

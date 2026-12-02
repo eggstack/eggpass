@@ -14,6 +14,10 @@ Notable changes to eggpass are listed here. The format follows
 
 ### Changed
 
+- Print `eggpass models` as labelled columns sized across every provider, so a
+  field name appears once per group instead of once per model. Context sizes
+  are shortened only when they convert exactly, and consecutive reasoning
+  levels print as a range.
 - Cache the daemon's model catalogues in memory for five minutes per provider,
   so a client that polls `GET /v1/models` does not turn every request into one
   upstream request per provider. A failed refresh serves that provider's last
