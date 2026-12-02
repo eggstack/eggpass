@@ -4,6 +4,28 @@ Notable changes to eggpass are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add `eggpass models`, which prints every model the signed-in providers publish,
+  grouped by provider, or the merged OpenAI model list with `--json`. It asks
+  the providers directly, so it works with the daemon stopped.
+
+### Changed
+
+- Print `eggpass models` as labelled columns sized across every provider, so a
+  field name appears once per group instead of once per model. Context sizes
+  are shortened only when they convert exactly, and consecutive reasoning
+  levels print as a range.
+- Cache the daemon's model catalogues in memory for five minutes per provider,
+  so a client that polls `GET /v1/models` does not turn every request into one
+  upstream request per provider. A failed refresh serves that provider's last
+  good list and is retried no more than every 30 seconds.
+- `GET /v1/models` and `GET /v1/models/{id}` answer `502` when every signed-in
+  provider fails, instead of dropping the failures and returning an empty list.
+  A server with no signed-in provider still returns an empty list.
+
 ## [0.1.4] - 2026-11-30
 
 ### Added

@@ -28,7 +28,7 @@ network interface.
 | Option | Meaning |
 | --- | --- |
 | `--config <PATH>` | Use a different TOML config file for this command. Other eggpass files stay in the usual data directory. |
-| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, or `usage`. |
+| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, `models`, or `usage`. |
 | `--verbose`, `-v` | Enable debug logging. |
 | `--help`, `-h` | Show help. |
 | `--version`, `-V` | Show the version. |
@@ -97,6 +97,50 @@ running, and the configured authentication state. It may contact signed-in
 providers to count available models. It never prints API keys or OAuth tokens.
 
 **Exit code:** `0` if the command completes.
+
+## `models`
+
+```sh
+eggpass models                        # every enabled provider you are signed in to
+eggpass models --provider xai         # one provider
+eggpass models --json                 # the merged OpenAI model list
+```
+
+Prints every model the signed-in providers publish, grouped under a provider
+heading with a count. A model published by both providers is listed under both,
+because the grouped output does not merge them.
+
+```text
+x.ai  2 models
+MODEL         CTX  EFFORTS
+grok-4.7     500k  low..xhigh
+grok-4.3       1M  none..xhigh
+
+ChatGPT  2 models
+MODEL         CTX  EFFORTS
+gpt-6.1-sol  500k  low..ultra
+gpt-6-luna   272k  low..max
+```
+
+`CTX` is the published context window and `EFFORTS` the reasoning levels the
+model accepts. A context size is shortened only when it converts exactly, so
+`1000000` prints as `1M` while `131072` stays `131072`. Levels that run in order
+print as a range, as in `low..xhigh`.
+
+Only fields the provider published are shown, so a model with no published
+context or effort shows only its id, and no level is ever inferred. Each
+provider is asked directly on this run, so a model that was just published
+appears without waiting for the daemon or restarting it. The command does not
+use the daemon's cache, does not need the daemon to run, and never reads the
+usage credential.
+
+`--json` prints the merged `{"object":"list","data":[...]}` document that
+`GET /v1/models` returns, pretty printed. As on that route, the first provider
+in display order wins a duplicate model ID.
+
+**Exit codes:** `0` if at least one model was printed, `1` if nothing was
+printed, either because every signed-in provider failed or because none
+published a model, and `2` if no provider is signed in.
 
 ## `usage`
 

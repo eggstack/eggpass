@@ -73,6 +73,7 @@ eggpass login              # choose a provider and sign in
 eggpass key add laptop     # copy the key, it's only shown once
 eggpass run                # start the local server
 eggpass status             # check login and server state
+eggpass models             # list the models your accounts can use
 ```
 
 x.ai signs in with a device code by default; `--oauth` uses a browser redirect
@@ -85,7 +86,8 @@ sign-in. Signing in again replaces that provider's saved credential.
 export EGGPASS_API_KEY='paste-the-key-here'
 ```
 
-Send a test request, replacing the model with an ID from `GET /v1/models`:
+Send a test request, replacing the model with an ID from `eggpass models` or
+`GET /v1/models`:
 
 ```sh
 curl http://127.0.0.1:8484/v1/chat/completions \
@@ -159,6 +161,7 @@ prompt or response history.
 | `eggpass logout` | Revoke and remove a provider credential. |
 | `eggpass refresh` | Force-refresh stored credentials without an inference request. |
 | `eggpass status` | Show provider login and server state. |
+| `eggpass models` | List the models the signed-in providers publish. |
 | `eggpass usage` | Show subscription usage where available. |
 | `eggpass run` | Start the server. Use `--foreground` to keep it in the terminal. |
 | `eggpass stop`, `restart` | Stop or restart the server. |

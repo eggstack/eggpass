@@ -95,9 +95,17 @@ and cannot satisfy the regular-key startup requirement.
 ## Model routing and discovery
 
 `GET /v1/models` fetches catalogues from signed-in providers and combines
-their usable entries. Provider availability and normalization can affect which
-models or fields appear. There is no compiled-in model list, so check the
-endpoint for current model IDs.
+their usable entries. Each provider's answer is cached in memory for five
+minutes, so a client that polls the list does not reach the provider on every
+request. A failed refresh keeps serving that provider's last good list and is
+retried no more than every 30 seconds. The route answers `502` only when every
+signed-in provider failed; with nobody signed in it still returns an empty list.
+
+Provider availability and normalization can affect which models or fields
+appear. There is no compiled-in model list, so check the endpoint for current
+model IDs; a model published moments ago can take up to five minutes to appear.
+`eggpass models` asks the providers directly and does not use the daemon's
+cache.
 
 The model name determines the provider. The default prefix map sends `grok-`
 models to x.ai and `gpt-` and `codex` models to ChatGPT. Change the map in

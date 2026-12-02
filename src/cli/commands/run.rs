@@ -229,11 +229,16 @@ fn serve(context: &Context) -> Result<(), CommandError> {
         let runtime = ProviderRuntime::new(id, &context.config, &context.paths);
         let upstream =
             crate::upstream::UpstreamClient::with_timeouts(&runtime.spec, context.config.timeouts);
+        let catalogue_upstream = crate::upstream::UpstreamClient::with_timeouts(
+            &runtime.spec,
+            crate::server::models::CATALOGUE_TIMEOUTS,
+        );
         providers.insert(
             id,
             ProviderHandle {
                 spec: runtime.spec,
                 upstream,
+                catalogue_upstream,
                 tokens: std::sync::Arc::new(runtime.tokens),
             },
         );
@@ -304,6 +309,7 @@ fn serve(context: &Context) -> Result<(), CommandError> {
         // Keep each provider's last inference status in memory for `eggpass usage`.
         inferences: Arc::new(crate::inference::InferenceState::new()),
         usage_cache,
+        catalogue_cache: crate::server::models::CatalogueCache::new(),
     });
 
     daemon::write_info(
