@@ -13,6 +13,8 @@ use crate::provider::usage::{
 use crate::timeutil;
 
 const CACHE_TTL: Duration = Duration::from_secs(600);
+/// A report with a provider that did not answer is asked again sooner.
+const PARTIAL_TTL: Duration = Duration::from_secs(30);
 const CLIENT_WAIT: Duration = Duration::from_secs(30);
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(5),
@@ -29,6 +31,7 @@ type Collector = dyn Fn(ProviderId) -> CollectedEntry + Send + Sync + 'static;
 #[derive(Debug, Clone, Copy)]
 struct CachePolicy {
     ttl: Duration,
+    partial_ttl: Duration,
     client_wait: Duration,
     retry_delays: [Duration; 3],
     cooldown: Duration,
@@ -36,6 +39,7 @@ struct CachePolicy {
 
 const DEFAULT_POLICY: CachePolicy = CachePolicy {
     ttl: CACHE_TTL,
+    partial_ttl: PARTIAL_TTL,
     client_wait: CLIENT_WAIT,
     retry_delays: RETRY_DELAYS,
     cooldown: FAILURE_COOLDOWN,
@@ -48,6 +52,8 @@ struct Snapshot {
     entries: Vec<ProviderEntry>,
     completed_at: Instant,
     updated_at_unix: i64,
+    /// One provider did not answer, so the report is not complete.
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -108,7 +114,9 @@ impl UsageCache {
     fn get_at(&self, now: Instant) -> CacheResponse {
         let mut state = lock(&self.state);
         if let Some(response) = response_for_state(&state, now, self.policy) {
-            // Requests arriving during refresh get 202 instead of blocking a handler thread.
+            // A request that arrives during a refresh is served the report
+            // that exists, or 202 when there is none, instead of blocking a
+            // handler thread.
             return response;
         }
 
@@ -135,14 +143,23 @@ impl UsageCache {
             return CacheResponse::Unavailable { retry_after: 1 };
         }
 
-        self.wait_for_started_refresh()
+        self.wait_for_started_refresh(now)
     }
 
-    fn wait_for_started_refresh(&self) -> CacheResponse {
+    fn wait_for_started_refresh(&self, now: Instant) -> CacheResponse {
         let deadline = Instant::now() + self.policy.client_wait;
         let mut state = lock(&self.state);
         loop {
-            let now = Instant::now();
+            // A report that is already available is served at once, even while
+            // the providers that did not answer are still being retried. The
+            // caller's clock decides what is fresh, so the wait agrees with
+            // the answer that started it.
+            if let Some(snapshot) = fresh_snapshot(&state, now, self.policy) {
+                return CacheResponse::Complete {
+                    snapshot,
+                    stale: false,
+                };
+            }
             if state.refresh.is_none() {
                 if let Some(response) = response_for_state(&state, now, self.policy) {
                     return response;
@@ -150,8 +167,16 @@ impl UsageCache {
                 return CacheResponse::Unavailable { retry_after: 1 };
             }
 
-            let remaining = deadline.saturating_duration_since(now);
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                // The deadline is reached. A report that exists is served,
+                // even when it is stale, so a client that waited gets the
+                // report instead of an error.
+                if let Some(CacheResponse::Complete { snapshot, stale }) =
+                    response_for_state(&state, now, self.policy)
+                {
+                    return CacheResponse::Complete { snapshot, stale };
+                }
                 return CacheResponse::TimedOut {
                     retry_after: retry_after(&state, now),
                 };
@@ -161,10 +186,10 @@ impl UsageCache {
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
-            if timeout.timed_out() && state.refresh.is_some() {
-                return CacheResponse::TimedOut {
-                    retry_after: retry_after(&state, Instant::now()),
-                };
+            if timeout.timed_out() {
+                // The deadline is reached. The loop reports it, unless a
+                // report was published in the meantime.
+                continue;
             }
         }
     }
@@ -190,6 +215,13 @@ fn run_refresh(
     if timed_out.is_empty() {
         finish_success(entries, &state, &changed);
         return;
+    }
+
+    // Some providers did not answer. Publish the report now, so the client is
+    // not held for the whole retry ladder, and keep retrying the slow ones in
+    // the background.
+    if answered(&entries, &timed_out) > 0 {
+        publish_partial(entries.clone(), &state, &changed);
     }
 
     for (retry_index, delay) in policy.retry_delays.iter().copied().enumerate() {
@@ -229,12 +261,25 @@ fn run_refresh(
             finish_success(entries, &state, &changed);
             return;
         }
+        if answered(&entries, &timed_out) > 0 {
+            // Keep the published report current while the slow providers are
+            // retried, so it does not expire under the client.
+            publish_partial(entries.clone(), &state, &changed);
+        }
     }
 
     let mut current = lock(&state);
     current.refresh = None;
-    current.cooldown_until = Some(Instant::now() + policy.cooldown);
+    if answered(&entries, &timed_out) == 0 {
+        // Nothing was collected, so back off instead of asking again at once.
+        current.cooldown_until = Some(Instant::now() + policy.cooldown);
+    }
     changed.notify_all();
+}
+
+/// The providers that answered, as opposed to the ones that timed out.
+fn answered(entries: &[ProviderEntry], timed_out: &[ProviderId]) -> usize {
+    entries.len() - timed_out.len()
 }
 
 fn collect_safely(collector: &Collector, provider: ProviderId) -> CollectedEntry {
@@ -261,9 +306,23 @@ fn finish_success(entries: Vec<ProviderEntry>, state: &Mutex<CacheState>, change
         entries,
         completed_at: Instant::now(),
         updated_at_unix: timeutil::now_unix(),
+        partial: false,
     });
     current.refresh = None;
     current.cooldown_until = None;
+    changed.notify_all();
+}
+
+/// Publish the report that is available now. The refresh continues in the
+/// background, so the client is not held for the whole retry ladder.
+fn publish_partial(entries: Vec<ProviderEntry>, state: &Mutex<CacheState>, changed: &Condvar) {
+    let mut current = lock(state);
+    current.snapshot = Some(Snapshot {
+        entries,
+        completed_at: Instant::now(),
+        updated_at_unix: timeutil::now_unix(),
+        partial: true,
+    });
     changed.notify_all();
 }
 
@@ -272,11 +331,9 @@ fn response_for_state(
     now: Instant,
     policy: CachePolicy,
 ) -> Option<CacheResponse> {
-    if let Some(snapshot) = &state.snapshot
-        && now.saturating_duration_since(snapshot.completed_at) < policy.ttl
-    {
+    if let Some(snapshot) = fresh_snapshot(state, now, policy) {
         return Some(CacheResponse::Complete {
-            snapshot: snapshot.clone(),
+            snapshot,
             stale: false,
         });
     }
@@ -292,9 +349,37 @@ fn response_for_state(
         });
     }
 
-    state.refresh.as_ref().map(|_| CacheResponse::Pending {
-        retry_after: retry_after(state, now),
-    })
+    if state.refresh.is_some() {
+        // A refresh is running. A report that was published earlier is still
+        // worth serving: the provider that did not answer is retried in the
+        // background, so the client keeps the report it already has.
+        return Some(match &state.snapshot {
+            Some(snapshot) => CacheResponse::Complete {
+                snapshot: snapshot.clone(),
+                stale: true,
+            },
+            None => CacheResponse::Pending {
+                retry_after: retry_after(state, now),
+            },
+        });
+    }
+
+    None
+}
+
+/// A report that is still current. A partial report expires sooner, so the
+/// provider that did not answer is asked again.
+fn fresh_snapshot(state: &CacheState, now: Instant, policy: CachePolicy) -> Option<Snapshot> {
+    let snapshot = state.snapshot.as_ref()?;
+    let ttl = if snapshot.partial {
+        policy.partial_ttl
+    } else {
+        policy.ttl
+    };
+    if now.saturating_duration_since(snapshot.completed_at) < ttl {
+        return Some(snapshot.clone());
+    }
+    None
 }
 
 fn retry_after(state: &CacheState, now: Instant) -> u64 {
@@ -397,6 +482,7 @@ mod tests {
     fn policy(client_wait: Duration, retry_delays: [Duration; 3]) -> CachePolicy {
         CachePolicy {
             ttl: Duration::from_secs(600),
+            partial_ttl: Duration::from_secs(30),
             client_wait,
             retry_delays,
             cooldown: Duration::from_millis(100),
@@ -447,9 +533,26 @@ mod tests {
         true
     }
 
+    /// Wait until the published report is no longer fresh.
+    fn wait_until_stale(cache: &UsageCache, timeout: Duration) -> CacheResponse {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let response = cache.get();
+            if matches!(response, CacheResponse::Complete { stale: true, .. }) {
+                return response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the published report never went stale"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn production_policy_matches_the_selected_contract() {
         assert_eq!(DEFAULT_POLICY.ttl, Duration::from_secs(600));
+        assert_eq!(DEFAULT_POLICY.partial_ttl, Duration::from_secs(30));
         assert_eq!(DEFAULT_POLICY.client_wait, Duration::from_secs(30));
         assert_eq!(
             DEFAULT_POLICY.retry_delays,
@@ -566,6 +669,9 @@ mod tests {
             cache.get(),
             CacheResponse::Complete { stale: false, .. }
         ));
+        // The client is served as soon as the first pass finishes; the retries
+        // of the slow provider run in the background.
+        assert!(wait_until_idle(&cache, Duration::from_secs(5)));
         assert_eq!(xai_calls.load(Ordering::SeqCst), 4);
         assert_eq!(openai_calls.load(Ordering::SeqCst), 1);
         let observed = observed.lock().unwrap();
@@ -573,6 +679,194 @@ mod tests {
         for (index, delay) in delays.iter().enumerate() {
             assert!(observed[index + 1].duration_since(observed[index]) >= *delay);
         }
+    }
+    #[test]
+    fn a_partial_report_is_served_while_the_slow_provider_is_retried() {
+        let xai_calls = Arc::new(AtomicUsize::new(0));
+        let openai_calls = Arc::new(AtomicUsize::new(0));
+        let xai_counter = Arc::clone(&xai_calls);
+        let openai_counter = Arc::clone(&openai_calls);
+        let cache = UsageCache::with_policy(
+            vec![ProviderId::Xai, ProviderId::OpenAi],
+            move |provider| match provider {
+                ProviderId::Xai => {
+                    xai_counter.fetch_add(1, Ordering::SeqCst);
+                    entry(provider, false)
+                }
+                ProviderId::OpenAi => {
+                    openai_counter.fetch_add(1, Ordering::SeqCst);
+                    entry(provider, true)
+                }
+            },
+            policy(
+                Duration::from_secs(5),
+                [
+                    Duration::from_millis(400),
+                    Duration::from_millis(400),
+                    Duration::from_millis(400),
+                ],
+            ),
+        );
+
+        let started = Instant::now();
+        let response = cache.get();
+        let elapsed = started.elapsed();
+
+        let CacheResponse::Complete { snapshot, stale } = response else {
+            panic!("a partial report is served at once");
+        };
+        assert!(!stale);
+        assert!(snapshot.partial, "the report is marked partial");
+        assert_eq!(snapshot.entries.len(), 2);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the client waited for the retry ladder ({elapsed:?})"
+        );
+
+        assert!(wait_until_idle(&cache, Duration::from_secs(5)));
+        assert_eq!(xai_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(openai_calls.load(Ordering::SeqCst), 4);
+        assert!(lock(&cache.state).snapshot.as_ref().unwrap().partial);
+    }
+
+    #[test]
+    fn an_expired_partial_report_is_served_while_the_ladder_continues() {
+        let openai_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&openai_calls);
+        let mut policy = policy(
+            Duration::from_secs(5),
+            [
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+            ],
+        );
+        policy.partial_ttl = Duration::from_millis(50);
+        let cache = UsageCache::with_policy(
+            vec![ProviderId::Xai, ProviderId::OpenAi],
+            move |provider| match provider {
+                ProviderId::Xai => entry(provider, false),
+                ProviderId::OpenAi => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    entry(provider, true)
+                }
+            },
+            policy,
+        );
+
+        // The first pass publishes a partial report, which is served at once.
+        assert!(matches!(
+            cache.get(),
+            CacheResponse::Complete { stale: false, .. }
+        ));
+
+        // Once that report expires it is still served, while the provider that
+        // did not answer keeps being retried.
+        let stale = wait_until_stale(&cache, Duration::from_secs(2));
+        assert!(matches!(stale, CacheResponse::Complete { stale: true, .. }));
+        let calls = openai_calls.load(Ordering::SeqCst);
+
+        assert!(wait_until_idle(&cache, Duration::from_secs(5)));
+        assert!(
+            openai_calls.load(Ordering::SeqCst) > calls,
+            "the provider that did not answer was not retried"
+        );
+    }
+
+    #[test]
+    fn a_waiting_client_is_served_the_report_that_exists() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let wait_for_release = Arc::clone(&release_rx);
+        let mut policy = policy(Duration::from_millis(50), [Duration::ZERO; 3]);
+        policy.ttl = Duration::ZERO;
+        let cache = UsageCache::with_policy(
+            vec![ProviderId::Xai],
+            move |provider| {
+                let _ = recv_release(&wait_for_release);
+                entry(provider, false)
+            },
+            policy,
+        );
+        {
+            // A report from an earlier run, already expired.
+            let mut state = lock(&cache.state);
+            state.snapshot = Some(Snapshot {
+                entries: vec![entry(ProviderId::Xai, false).entry],
+                completed_at: Instant::now() - Duration::from_secs(1),
+                updated_at_unix: 1_800_000_000,
+                partial: false,
+            });
+        }
+
+        // The refresh produces nothing new, so the client that waited is
+        // served the report that exists instead of a timeout.
+        assert!(matches!(
+            cache.get(),
+            CacheResponse::Complete { stale: true, .. }
+        ));
+        release_tx.send(()).unwrap();
+        assert!(wait_until_idle(&cache, Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn a_partial_report_is_asked_again_before_a_complete_one_expires() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let mut policy = policy(Duration::from_secs(5), [Duration::ZERO; 3]);
+        policy.partial_ttl = Duration::from_millis(50);
+        let cache = UsageCache::with_policy(
+            vec![ProviderId::Xai, ProviderId::OpenAi],
+            move |provider| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                entry(provider, provider == ProviderId::OpenAi)
+            },
+            policy,
+        );
+
+        assert!(matches!(cache.get(), CacheResponse::Complete { .. }));
+        assert!(wait_until_idle(&cache, Duration::from_secs(5)));
+        let first = calls.load(Ordering::SeqCst);
+
+        // The provider that did not answer is asked again long before a
+        // complete report would expire.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(matches!(cache.get(), CacheResponse::Complete { .. }));
+        assert!(calls.load(Ordering::SeqCst) > first);
+    }
+
+    #[test]
+    fn the_report_becomes_complete_when_the_slow_provider_answers() {
+        let openai_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&openai_calls);
+        let cache = UsageCache::with_policy(
+            vec![ProviderId::Xai, ProviderId::OpenAi],
+            move |provider| match provider {
+                ProviderId::Xai => entry(provider, false),
+                ProviderId::OpenAi => {
+                    let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                    entry(provider, attempt < 2)
+                }
+            },
+            policy(
+                Duration::from_secs(5),
+                [
+                    Duration::from_millis(100),
+                    Duration::from_millis(100),
+                    Duration::from_millis(100),
+                ],
+            ),
+        );
+
+        let CacheResponse::Complete { snapshot, .. } = cache.get() else {
+            panic!("the partial report is served at once");
+        };
+        assert!(snapshot.partial);
+
+        assert!(wait_until_idle(&cache, Duration::from_secs(5)));
+        let snapshot = lock(&cache.state).snapshot.clone().unwrap();
+        assert!(!snapshot.partial, "a complete report is not partial");
+        assert_eq!(openai_calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -595,6 +889,7 @@ mod tests {
                 entries: vec![entry(ProviderId::Xai, false).entry],
                 completed_at: Instant::now(),
                 updated_at_unix: 1_800_000_000,
+                partial: false,
             });
         }
 
@@ -734,6 +1029,7 @@ mod tests {
                 entries: vec![entry(ProviderId::Xai, false).entry],
                 completed_at: Instant::now(),
                 updated_at_unix: 1_800_000_000,
+                partial: false,
             });
         }
         let (stale_context, _stale_directory) = route_context(stale_cache);
@@ -768,5 +1064,47 @@ mod tests {
             Some(CACHE_CONTROL)
         );
         assert_eq!(handle(&empty_context).status, 503);
+    }
+
+    #[test]
+    fn the_route_serves_a_stale_partial_report_instead_of_202() {
+        let mut policy = policy(
+            Duration::from_secs(5),
+            [
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+            ],
+        );
+        policy.partial_ttl = Duration::from_millis(50);
+        let cache = UsageCache::with_policy(
+            vec![ProviderId::Xai, ProviderId::OpenAi],
+            |provider| entry(provider, provider == ProviderId::OpenAi),
+            policy,
+        );
+        let (context, _directory) = route_context(cache);
+
+        assert_eq!(handle(&context).status, 200);
+
+        // The published report expires while the ladder runs, and the route
+        // keeps serving it instead of answering 202.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let response = handle(&context);
+            if response_header(&response, "X-Eggpass-Usage-Stale") == Some("true") {
+                assert_eq!(response.status, 200);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the route never served the stale report"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(wait_until_idle(
+            &context.usage_cache,
+            Duration::from_secs(5)
+        ));
     }
 }

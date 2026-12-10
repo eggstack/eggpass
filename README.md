@@ -128,10 +128,11 @@ Requests route by model name. The longest matching prefix in
 With the defaults, `grok-` models go to x.ai and `gpt-` and `codex` models go
 to ChatGPT.
 
-`GET /v1/models` merges live catalogues from signed-in providers. A provider
-that is unavailable or does not return a usable catalogue may contribute no
-models. Normalization can also hide provider-specific fields, so check the
-endpoint for current model IDs rather than relying on a built-in list.
+`GET /v1/models` merges catalogues from signed-in providers, caching each for
+five minutes. A failed refresh keeps that provider's last good list, and a
+provider that never answered contributes no models. Normalization can also
+hide provider-specific fields, so check the endpoint for current model IDs
+rather than relying on a built-in list.
 
 `eggpass` serves Chat Completions and the Responses API. ChatGPT Chat
 Completions requests are translated to and from the Responses API. Routing,
@@ -160,7 +161,7 @@ prompt or response history.
 | `eggpass login` | Sign in to a provider. |
 | `eggpass logout` | Revoke and remove a provider credential. |
 | `eggpass refresh` | Force-refresh stored credentials without an inference request. |
-| `eggpass status` | Show provider login and server state. |
+| `eggpass status` | Show provider login and server state. An expired token is refreshed first. |
 | `eggpass models` | List the models the signed-in providers publish. |
 | `eggpass usage` | Show subscription usage where available. |
 | `eggpass run` | Start the server. Use `--foreground` to keep it in the terminal. |

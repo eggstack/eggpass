@@ -50,6 +50,9 @@ pub fn refresh(context: &Context, provider: Option<ProviderId>) -> Result<(), Co
             TokenError::Store(_) => {
                 format!("could not read or write the stored {provider_name} credentials")
             }
+            TokenError::NotSaved(error) => format!(
+                "the refreshed {provider_name} credentials could not be saved ({error}); run {login_command}"
+            ),
             TokenError::Lock(_) => {
                 format!("could not acquire the {provider_name} credential refresh lock")
             }
@@ -64,4 +67,24 @@ pub fn refresh(context: &Context, provider: Option<ProviderId>) -> Result<(), Co
 
     println!("Credentials refreshed for {}.", provider.display_name());
     Ok(())
+}
+
+/// A short reason for a credential that could not be refreshed.
+pub(super) fn short_reason(error: &TokenError) -> &'static str {
+    match error {
+        TokenError::NotLoggedIn => "run `eggpass login`",
+        TokenError::NoRefreshToken => {
+            "the stored credentials carry no refresh token; run `eggpass login`"
+        }
+        TokenError::Store(_) => {
+            "the stored credentials could not be read or written; run `eggpass login`"
+        }
+        TokenError::NotSaved(_) => {
+            "the refreshed credentials could not be saved; run `eggpass login`"
+        }
+        TokenError::Lock(_) => {
+            "the credential refresh lock could not be taken; run `eggpass refresh`"
+        }
+        TokenError::Auth(_) => "the stored credentials could not be refreshed; run `eggpass login`",
+    }
 }

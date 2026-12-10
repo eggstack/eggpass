@@ -140,8 +140,11 @@ CLI fallback behavior are in
 [commands.md](commands.md#daemon-endpoint-get-v1usage). ChatGPT's OAuth flow
 has no quota endpoint, so OpenAI usage is unavailable rather than estimated;
 when OpenAI is enabled, the optional local Codex app-server may provide a
-report from a separate account. The daemon's proactive token checks use a
-four-second OAuth deadline and retry on the next minute if a refresh fails.
+report from a separate account. A Codex session that does not answer is
+reported as a timeout, not as an account without a quota API. The daemon's
+proactive token checks use a four-second OAuth deadline and retry on the next
+minute if a refresh fails; a failure that keeps failing is logged again every
+ten minutes with its age.
 
 ## Updates
 

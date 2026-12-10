@@ -226,6 +226,59 @@ impl Server {
 }
 
 const TOKEN_REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Repeat a refresh failure that has not recovered, so the log carries its age.
+const REFRESH_FAILURE_RELOG: Duration = Duration::from_secs(600);
+/// Tracks a failing background refresh, so a lasting failure is logged again.
+#[derive(Default)]
+struct RefreshFailure {
+    failing: bool,
+    since: Option<std::time::Instant>,
+    /// When the failure was last written to the log.
+    last_logged: Option<std::time::Instant>,
+}
+
+/// What the log should say about a failing background refresh.
+enum RefreshFailureLog {
+    /// The first failure of a streak.
+    Started,
+    /// A failure that is still going and is old enough to repeat.
+    Repeating { age: Duration },
+    /// A failure that is still going but recent.
+    Quiet,
+}
+
+impl RefreshFailure {
+    /// Note a failure and say what the log should carry.
+    fn note(&mut self, now: std::time::Instant, repeat_after: Duration) -> RefreshFailureLog {
+        let since = *self.since.get_or_insert(now);
+        if !self.failing {
+            self.failing = true;
+            self.last_logged = Some(now);
+            return RefreshFailureLog::Started;
+        }
+        let age = now.saturating_duration_since(since);
+        // The repeat follows its own cadence, not the check interval, so a
+        // long outage is reported every ten minutes rather than every minute.
+        let due = self
+            .last_logged
+            .is_none_or(|last| now.saturating_duration_since(last) >= repeat_after);
+        if age >= repeat_after && due {
+            self.last_logged = Some(now);
+            RefreshFailureLog::Repeating { age }
+        } else {
+            RefreshFailureLog::Quiet
+        }
+    }
+
+    /// Note a success. It reports whether the refresh had been failing.
+    fn note_success(&mut self) -> bool {
+        let recovered = self.failing;
+        self.failing = false;
+        self.since = None;
+        self.last_logged = None;
+        recovered
+    }
+}
 
 fn spawn_token_refresh_workers(context: &ServerContext) -> Vec<(mpsc::Sender<()>, JoinHandle<()>)> {
     let mut workers = Vec::new();
@@ -236,32 +289,39 @@ fn spawn_token_refresh_workers(context: &ServerContext) -> Vec<(mpsc::Sender<()>
         let worker = thread::Builder::new()
             .name(format!("eggpass-{}-token-refresh", provider.as_str()))
             .spawn(move || {
-                let mut failed = false;
+                let mut failure = RefreshFailure::default();
                 run_refresh_worker(receiver, TOKEN_REFRESH_CHECK_INTERVAL, || {
                     match tokens.refresh_if_needed() {
                         Ok(()) => {
-                            if failed {
+                            if failure.note_success() {
                                 crate::logging::info(&format!(
                                     "{} background credential refresh recovered",
                                     provider.display_name()
                                 ));
-                                failed = false;
                             }
                         }
                         Err(error) => {
-                            if !failed {
-                                let reason = match error {
-                                    TokenError::NotLoggedIn => "credentials unavailable",
-                                    TokenError::Store(_) => "credential store error",
-                                    TokenError::Lock(_) => "credential refresh lock error",
-                                    TokenError::Auth(_) => "OAuth refresh error",
-                                    TokenError::NoRefreshToken => "no refresh token",
-                                };
-                                crate::logging::warn(&format!(
+                            let reason = match &error {
+                                TokenError::NotLoggedIn => "credentials unavailable",
+                                TokenError::Store(_) => "credential store error",
+                                TokenError::NotSaved(_) => "credential not saved",
+                                TokenError::Lock(_) => "credential refresh lock error",
+                                TokenError::Auth(_) => "OAuth refresh error",
+                                TokenError::NoRefreshToken => "no refresh token",
+                            };
+                            match failure.note(std::time::Instant::now(), REFRESH_FAILURE_RELOG) {
+                                RefreshFailureLog::Started => crate::logging::warn(&format!(
                                     "{} background credential refresh failed ({reason}); will retry",
                                     provider.display_name()
-                                ));
-                                failed = true;
+                                )),
+                                // A failure that lasts is worth repeating: the
+                                // age of the outage belongs in the log.
+                                RefreshFailureLog::Repeating { age } => crate::logging::warn(&format!(
+                                    "{} background credential refresh still failing after {} ({reason}); will retry",
+                                    provider.display_name(),
+                                    crate::timeutil::humanize_duration(age.as_secs() as i64)
+                                )),
+                                RefreshFailureLog::Quiet => {}
                             }
                         }
                     }
@@ -641,6 +701,64 @@ mod refresh_worker_tests {
 
         assert_eq!(checks.load(Ordering::SeqCst), 2);
     }
+}
+#[test]
+fn a_refresh_failure_is_logged_once_and_repeated_when_it_ages() {
+    let mut failure = RefreshFailure::default();
+    let start = std::time::Instant::now();
+
+    assert!(matches!(
+        failure.note(start, Duration::from_secs(600)),
+        RefreshFailureLog::Started
+    ));
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(60), Duration::from_secs(600)),
+        RefreshFailureLog::Quiet
+    ));
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(600), Duration::from_secs(600)),
+        RefreshFailureLog::Repeating { .. }
+    ));
+    // The repeat has its own cadence, so the checks that follow it stay quiet
+    // until the next repeat is due.
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(660), Duration::from_secs(600)),
+        RefreshFailureLog::Quiet
+    ));
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(1199), Duration::from_secs(600)),
+        RefreshFailureLog::Quiet
+    ));
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(1200), Duration::from_secs(600)),
+        RefreshFailureLog::Repeating { .. }
+    ));
+}
+
+#[test]
+fn a_recovered_refresh_starts_a_new_streak() {
+    let mut failure = RefreshFailure::default();
+    let start = std::time::Instant::now();
+
+    assert!(matches!(
+        failure.note(start, Duration::from_secs(600)),
+        RefreshFailureLog::Started
+    ));
+    assert!(failure.note_success());
+    assert!(!failure.note_success());
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(600), Duration::from_secs(600)),
+        RefreshFailureLog::Started
+    ));
+    // The new streak repeats on its own cadence, counted from its own start.
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(660), Duration::from_secs(600)),
+        RefreshFailureLog::Quiet
+    ));
+    assert!(matches!(
+        failure.note(start + Duration::from_secs(1200), Duration::from_secs(600)),
+        RefreshFailureLog::Repeating { .. }
+    ));
 }
 
 #[cfg(test)]

@@ -175,7 +175,12 @@ pub fn save(path: &Path, auth: &StoredAuth) -> Result<(), StoreError> {
         std::process::id()
     ));
 
-    write_private_file(&temporary, text.as_bytes())?;
+    if let Err(error) = write_private_file(&temporary, text.as_bytes()) {
+        // A failed write leaves the temporary file behind. Remove it so the
+        // credentials directory holds only real credential files.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     match std::fs::rename(&temporary, path) {
         Ok(()) => {}
         Err(source) => {
@@ -493,5 +498,23 @@ mod tests {
         let auth = sample();
         assert!(auth.is_fresh(0, 300));
         assert!(!auth.is_fresh(900, 300));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        // The write cannot finish, so it fails.
+        let temporary = dir
+            .path()
+            .join(format!(".auth.json.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &temporary).expect("the write fails");
+
+        assert!(save(&path, &sample()).is_err());
+        assert!(
+            std::fs::symlink_metadata(&temporary).is_err(),
+            "the temporary file was left behind"
+        );
+        assert!(!path.exists(), "the credential file was written");
     }
 }

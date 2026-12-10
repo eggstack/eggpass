@@ -81,10 +81,13 @@ token is not near expiry. It sends no inference request and keeps the existing
 credentials. Without `--provider`, the picker lists providers with stored
 credentials; cancelling does nothing. A successful refresh stores rotated
 credentials. If the provider rejects the refresh, or the stored credentials
-have no refresh token, run `eggpass login --provider <ID>`. The command
-returns `1` when an explicitly selected provider cannot be refreshed. With no
-selected provider and no stored credentials, it prints `Not logged in.` and
-returns `0`.
+have no refresh token, run `eggpass login --provider <ID>`. If the provider
+rotated the credentials but the credential file cannot be written, the command
+says the credentials could not be saved and asks for the same sign-in; the
+running daemon keeps the new credentials in memory until the next sign-in. The
+command returns `1` when an explicitly selected provider cannot be refreshed.
+With no selected provider and no stored credentials, it prints `Not logged in.`
+and returns `0`.
 
 ## `status`
 
@@ -95,6 +98,10 @@ eggpass status
 Shows stored account state, the live address and port when the daemon is
 running, and the configured authentication state. It may contact signed-in
 providers to count available models. It never prints API keys or OAuth tokens.
+An expired access token is refreshed at once, so the token line reports the
+state that is true now; a refresh that fails says why and points at
+`eggpass login`. The refresh is bounded to about ten seconds per provider, so
+a refresh that another process is holding is reported rather than waited on.
 
 **Exit code:** `0` if the command completes.
 
@@ -124,8 +131,9 @@ gpt-6-luna   272k  low..max
 
 `CTX` is the published context window and `EFFORTS` the reasoning levels the
 model accepts. A context size is shortened only when it converts exactly, so
-`1000000` prints as `1M` while `131072` stays `131072`. Levels that run in order
-print as a range, as in `low..xhigh`.
+`1000000` prints as `1M` while `131072` stays `131072`. Three or more
+consecutive levels print as a range, as in `low..xhigh`; a shorter run, or one
+with a gap, stays a list.
 
 Only fields the provider published are shown, so a model with no published
 context or effort shows only its id, and no level is ever inferred. Each
@@ -174,6 +182,8 @@ here is separate from inference requests, which are billed to the xAI API
 tier. If quota is unavailable, the report may include the latest inference
 HTTP status kept by the daemon in memory. That endpoint reports only
 per-provider client-facing status codes, never prompts or response bodies.
+A provider that did not answer within its deadline appears as failed with the
+reason, and the report still succeeds when another provider answered.
 
 **Exit codes:** `0` if at least one provider is signed in and not every
 selected provider failed operationally, `1` if every selected provider failed
@@ -194,20 +204,32 @@ result may describe a different account from Eggpass's inference credential.
 A complete report stays in daemon memory for 600 seconds from completion. A
 cache hit does not contact providers. A cold or expired request starts one
 shared refresh, and its initiating client waits at most 30 seconds; after that
-it receives `504` while the refresh continues. Other requests during the
-refresh receive `202` with `Retry-After`. Timed-out providers alone are
-retried, at most three times after the initial attempt, spaced 5, 15, and 30
-seconds apart. xAI usage requests have 15-second request and body timeouts and
+it receives `504` while the refresh continues, unless a report was published
+in the meantime. Other requests during the refresh receive `202` with
+`Retry-After` when no report has been published yet, and the report that
+exists with `X-Eggpass-Usage-Stale: true` when one has. Timed-out providers
+alone are retried, at most three times after the initial attempt, spaced 5, 15,
+and 30 seconds apart. xAI usage requests have 15-second request and body timeouts and
 a 5-second connect cap; OAuth refresh has a 60-second total deadline; the
 optional local Codex session has an 8-second deadline.
+
+When some providers answer and others do not, the daemon publishes the report
+it already has instead of holding the client for the whole retry ladder. The
+initiating client receives `200` with the provider that did not answer marked
+as failed, and that provider keeps being retried in the background. A partial
+report expires after 30 seconds rather than 600, so the provider that did not
+answer is asked again once that report is stale. Between two retry rounds the
+expired report is served with `X-Eggpass-Usage-Stale: true` instead of being
+replaced by a `202`, so a client keeps the report it already has while the
+retries continue.
 
 Successful responses include `Cache-Control: private, no-store`,
 `X-Eggpass-Usage-Age` in integer seconds, and `X-Eggpass-Usage-Updated-At` in
 RFC 3339 UTC. `last_inference` is attached from current daemon state on every
-response. If every retry fails, the last successful report is returned with
-`X-Eggpass-Usage-Stale: true` during a 600-second cooldown; when no successful
-report exists, the endpoint returns `503` with `Retry-After`. A process
-restart clears the snapshot and cooldown. There is no polling, disk
+response. If no provider answered at all, the last successful report is
+returned with `X-Eggpass-Usage-Stale: true` during a 600-second cooldown; when
+no successful report exists, the endpoint returns `503` with `Retry-After`. A
+process restart clears the snapshot and cooldown. There is no polling, disk
 persistence, or force-refresh operation.
 
 ## `probe`

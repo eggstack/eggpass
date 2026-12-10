@@ -70,6 +70,11 @@ pub(crate) fn collect_entry(
         } else {
             let outcome = match tokens.current() {
                 Ok(None) => ProviderUsage::NotSignedIn,
+                // A Codex session that did not answer is not a missing quota
+                // API, so say what actually happened.
+                Ok(Some(_)) if codex_timed_out => ProviderUsage::Failed {
+                    reason: "the Codex app-server did not answer in time".to_string(),
+                },
                 Ok(Some(_)) => crate::provider::usage::openai::unavailable(),
                 Err(err) => ProviderUsage::Failed {
                     reason: format!("could not read the stored credentials ({err})"),
@@ -144,6 +149,51 @@ mod tests {
         assert_eq!(enabled_provider_ids(&config), vec![ProviderId::OpenAi]);
         config.providers.openai.enabled = false;
         assert!(enabled_provider_ids(&config).is_empty());
+    }
+
+    #[test]
+    fn a_codex_timeout_is_reported_as_a_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.json");
+        let auth = crate::auth::store::StoredAuth {
+            access_token: "access".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            id_token: None,
+            token_type: "Bearer".to_string(),
+            scope: None,
+            client_id: "client".to_string(),
+            issuer: "https://auth.openai.com".to_string(),
+            expires_at: Some(1_000),
+            obtained_at: 0,
+            user_id: None,
+            email: None,
+            ext_agent_host_id: None,
+            plan_enabled: false,
+        };
+        crate::auth::store::save(&path, &auth).unwrap();
+
+        let config = crate::config::Config::default();
+        let spec = crate::provider::spec_for(crate::provider::ProviderId::OpenAi, &config);
+        let client = crate::auth::OAuthClient::for_provider(&spec, &spec.entry_client_id);
+        let tokens = TokenManager::new(path, client);
+
+        let collected = collect_entry(
+            crate::provider::ProviderId::OpenAi,
+            Upstream::Api,
+            &tokens,
+            Timeouts::default(),
+            Some(CodexCollection {
+                report: None,
+                timed_out: true,
+            }),
+            "https://api.x.ai/v1/billing",
+        );
+
+        assert!(collected.timed_out);
+        let ProviderUsage::Failed { reason } = collected.entry.outcome else {
+            panic!("a Codex timeout is a failure, not a missing quota API");
+        };
+        assert_eq!(reason, "the Codex app-server did not answer in time");
     }
 
     #[test]

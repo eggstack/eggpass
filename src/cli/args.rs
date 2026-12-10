@@ -842,7 +842,8 @@ pub fn command_help(name: &str) -> String {
             just published appears without waiting for the daemon. Without\n\
             --provider every enabled provider you are signed in to is asked.\n\n\
             CTX is the published context window and EFFORTS the reasoning\n\
-            levels the model accepts, shown as a range when they run in order.\n\n\
+            levels the model accepts, shown as a range when three or more\n\
+            consecutive levels are published.\n\n\
              --json   Print the merged OpenAI model list instead of the grouping\n"
                 .to_string()
         }

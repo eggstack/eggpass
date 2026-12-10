@@ -16,8 +16,8 @@ Notable changes to eggpass are listed here. The format follows
 
 - Print `eggpass models` as labelled columns sized across every provider, so a
   field name appears once per group instead of once per model. Context sizes
-  are shortened only when they convert exactly, and consecutive reasoning
-  levels print as a range.
+  are shortened only when they convert exactly, and three or more consecutive
+  reasoning levels print as a range.
 - Cache the daemon's model catalogues in memory for five minutes per provider,
   so a client that polls `GET /v1/models` does not turn every request into one
   upstream request per provider. A failed refresh serves that provider's last
@@ -25,6 +25,26 @@ Notable changes to eggpass are listed here. The format follows
 - `GET /v1/models` and `GET /v1/models/{id}` answer `502` when every signed-in
   provider fails, instead of dropping the failures and returning an empty list.
   A server with no signed-in provider still returns an empty list.
+
+### Fixed
+
+- Refresh an expired credential when `eggpass status` reads it, instead of
+  promising a refresh on the next request. The token line now reports the
+  state that is true at that moment.
+- Keep rotated credentials in memory when the credential file cannot be
+  written. The provider rotates the refresh token during a refresh, so a failed
+  write used to discard the only usable copy and break every later refresh.
+  The session keeps working with the new credentials, and `eggpass refresh`
+  reports that a new sign-in is needed to make them durable.
+- Remove the temporary credential file when a write fails, so the credentials
+  directory holds only real credential files.
+- Serve the usage report as soon as the first pass finishes. A provider that
+  did not answer is reported as failed and retried in the background, instead
+  of holding the client for the whole retry ladder and answering `504`.
+- Report a Codex session that did not answer as a timeout, not as a ChatGPT
+  account without a quota API.
+- Log a background credential refresh that keeps failing again every ten
+  minutes, with the age of the failure.
 
 ## [0.1.4] - 2026-11-30
 

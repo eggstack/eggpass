@@ -2,10 +2,12 @@
 //! in-process mutex, credential-file lock, and post-lock re-read coordinate
 //! callers across threads and processes.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::client::{AuthError, OAuthClient, TokenSet};
 use super::store::{self, StoreError, StoredAuth};
@@ -17,10 +19,15 @@ pub const REFRESH_SKEW_SECS: i64 = 5 * 60;
 /// A daemon refresh check should not hold shutdown open during an outage.
 const BACKGROUND_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// How often a bounded lock wait checks the lock again.
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 #[derive(Debug)]
 pub enum TokenError {
     NotLoggedIn,
     Store(StoreError),
+    /// The provider issued new credentials that could not be written.
+    NotSaved(StoreError),
     Lock(std::io::Error),
     Auth(AuthError),
     NoRefreshToken,
@@ -31,6 +38,10 @@ impl std::fmt::Display for TokenError {
         match self {
             TokenError::NotLoggedIn => write!(f, "not logged in — run `eggpass login`"),
             TokenError::Store(err) => write!(f, "{err}"),
+            TokenError::NotSaved(err) => write!(
+                f,
+                "the refreshed credentials could not be saved ({err}) — run `eggpass login`"
+            ),
             TokenError::Lock(err) => {
                 write!(f, "could not acquire the credential refresh lock ({err})")
             }
@@ -71,6 +82,12 @@ pub struct TokenManager {
     import_source: Option<PathBuf>,
     lock: Mutex<()>,
     skew: i64,
+    /// Credentials from a refresh that could not be written.
+    ///
+    /// The provider rotates the refresh token during the call, so a failed
+    /// write leaves the stored one dead. The new credentials stay here so the
+    /// session keeps working until the next sign-in.
+    latest: Mutex<Option<StoredAuth>>,
 }
 
 impl crate::upstream::TokenProvider for TokenManager {
@@ -91,6 +108,7 @@ impl TokenManager {
             import_source: None,
             lock: Mutex::new(()),
             skew: REFRESH_SKEW_SECS,
+            latest: Mutex::new(None),
         }
     }
 
@@ -102,10 +120,50 @@ impl TokenManager {
 
     /// Read credentials without triggering a refresh.
     pub fn current(&self) -> Result<Option<StoredAuth>, TokenError> {
-        Ok(store::load_or_import(
-            &self.path,
-            self.import_source.as_deref(),
-        )?)
+        let stored = store::load_or_import(&self.path, self.import_source.as_deref())?;
+        Ok(self.preferred(stored))
+    }
+
+    /// The credential file is the shared truth. A credential kept in memory is
+    /// used only while it is newer and still valid, and only while the file is
+    /// still there: a removed file means the credential was revoked.
+    fn preferred(&self, stored: Option<StoredAuth>) -> Option<StoredAuth> {
+        let file = stored?;
+        let remembered = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(remembered) = remembered else {
+            return Some(file);
+        };
+        // A refresh that lands in the same second as the stored credential
+        // is still the newer one, so the file does not win a tie.
+        if remembered.obtained_at >= file.obtained_at
+            && remembered.is_fresh(timeutil::now_unix(), 0)
+        {
+            Some(remembered)
+        } else {
+            Some(file)
+        }
+    }
+
+    /// Keep credentials that could not be written.
+    fn remember(&self, auth: &StoredAuth) {
+        let mut latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *latest = Some(auth.clone());
+    }
+
+    /// Drop the credentials kept in memory; the file holds the current ones.
+    fn forget(&self) {
+        let mut latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *latest = None;
     }
 
     /// Refresh first if the access token is about to expire.
@@ -123,15 +181,30 @@ impl TokenManager {
 
     /// Force refresh even when the access token is still fresh.
     pub fn refresh_now(&self) -> Result<(), TokenError> {
+        self.refresh_now_within(None)
+    }
+
+    /// Force refresh within a deadline.
+    ///
+    /// The lock wait and the OAuth call share the deadline, so the whole
+    /// refresh is bounded by it.
+    pub fn refresh_now_with_timeout(&self, timeout: Duration) -> Result<(), TokenError> {
+        self.refresh_now_within(Some(timeout))
+    }
+
+    fn refresh_now_within(&self, timeout: Option<Duration>) -> Result<(), TokenError> {
         if self.current()?.is_none() {
             return Err(TokenError::NotLoggedIn);
         }
-        let guard = self.lock();
-        let _process_guard = self.process_lock()?;
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let guard = self.lock_until(deadline)?;
+        let _process_guard = self.process_lock_until(deadline)?;
         let Some(auth) = self.current()? else {
             return Err(TokenError::NotLoggedIn);
         };
-        self.refresh_locked(&guard, &auth, None).map(|_| ())
+        let call_timeout =
+            deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        self.refresh_locked(&guard, &auth, call_timeout).map(|_| ())
     }
 
     fn usable_auth(
@@ -156,8 +229,16 @@ impl TokenManager {
             return Ok(Some(auth));
         }
 
-        self.refresh_locked(&guard, &auth, refresh_timeout)
-            .map(Some)
+        match self.refresh_locked(&guard, &auth, refresh_timeout) {
+            Ok(refreshed) => Ok(Some(refreshed)),
+            // The provider issued a usable token but the write failed. Keep it
+            // for this session; a new sign-in is needed to make it durable.
+            Err(TokenError::NotSaved(error)) => {
+                self.warn_not_saved(&error);
+                Ok(self.current()?)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Refresh only if the rejected token is still current, avoiding a 401
@@ -177,7 +258,17 @@ impl TokenManager {
             return Ok(auth.access_token);
         }
 
-        Ok(self.refresh_locked(&guard, &auth, None)?.access_token)
+        match self.refresh_locked(&guard, &auth, None) {
+            Ok(refreshed) => Ok(refreshed.access_token),
+            Err(TokenError::NotSaved(error)) => {
+                self.warn_not_saved(&error);
+                match self.current()? {
+                    Some(auth) => Ok(auth.access_token),
+                    None => Err(TokenError::NotLoggedIn),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The caller must hold the refresh lock.
@@ -198,6 +289,9 @@ impl TokenManager {
             current.client_id.clone()
         };
         let tokens = match timeout {
+            Some(timeout) if timeout.is_zero() => {
+                return Err(TokenError::Auth(AuthError::Timeout("refresh")));
+            }
             Some(timeout) => {
                 self.client
                     .refresh_as_with_timeout(&refresh_token, &client_id, timeout)?
@@ -206,15 +300,39 @@ impl TokenManager {
         };
         let refreshed = merge_refreshed(current, &tokens);
 
-        store::save(&self.path, &refreshed)?;
-        Ok(refreshed)
+        match store::save(&self.path, &refreshed) {
+            Ok(()) => {
+                // The file is the truth again, so the remembered copy is stale.
+                self.forget();
+                Ok(refreshed)
+            }
+            Err(error) => {
+                // The provider already rotated the refresh token, so the
+                // stored one is dead. Keep the new credentials in memory: the
+                // session keeps working even though the file does not.
+                self.remember(&refreshed);
+                Err(TokenError::NotSaved(error))
+            }
+        }
+    }
+
+    /// The refreshed credentials work but are not on disk.
+    fn warn_not_saved(&self, error: &StoreError) {
+        crate::logging::warn(&format!(
+            "the refreshed credentials could not be saved ({error}); sign in again to make them durable"
+        ));
     }
 
     /// Prevent the daemon and CLI from rotating the same refresh token at once.
     fn process_lock(&self) -> Result<File, TokenError> {
+        self.process_lock_until(None)
+    }
+
+    /// Take the sidecar lock, giving up at the deadline instead of waiting.
+    fn process_lock_until(&self, deadline: Option<Instant>) -> Result<File, TokenError> {
         let Some(file_name) = self.path.file_name() else {
-            return Err(TokenError::Lock(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(TokenError::Lock(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "credential path has no file name",
             )));
         };
@@ -235,13 +353,59 @@ impl TokenManager {
             .open(&lock_path)
             .map_err(TokenError::Lock)?;
         crate::paths::restrict_permissions(&lock_path, 0o600).map_err(TokenError::Lock)?;
-        file.lock().map_err(TokenError::Lock)?;
+
+        match deadline {
+            None => {
+                file.lock().map_err(TokenError::Lock)?;
+            }
+            Some(deadline) => {
+                // The lock is taken without waiting, so a refresh that is
+                // already running elsewhere is reported rather than waited on.
+                loop {
+                    match file.try_lock() {
+                        Ok(()) => break,
+                        Err(TryLockError::WouldBlock) => {}
+                        Err(TryLockError::Error(error)) => return Err(TokenError::Lock(error)),
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(TokenError::Lock(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the credential refresh lock is held by another process",
+                        )));
+                    }
+                    thread::sleep(LOCK_POLL_INTERVAL);
+                }
+            }
+        }
         Ok(file)
     }
 
     /// Ignore lock poisoning so an unrelated panic cannot stop token refresh.
     fn lock(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Take the in-process refresh lock, giving up at the deadline.
+    fn lock_until(&self, deadline: Option<Instant>) -> Result<MutexGuard<'_, ()>, TokenError> {
+        let Some(deadline) = deadline else {
+            return Ok(self.lock());
+        };
+        loop {
+            match self.lock.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(TokenError::Lock(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the credential refresh lock is held by another thread",
+                )));
+            }
+            thread::sleep(LOCK_POLL_INTERVAL);
+        }
     }
 }
 
@@ -354,6 +518,45 @@ mod tests {
         let client = OAuthClient::for_provider(&spec, &spec.entry_client_id);
         TokenManager::new(path.to_path_buf(), client)
     }
+    /// A loopback OAuth stub that answers `count` refresh requests.
+    fn oauth_stub(count: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local OAuth stub binds");
+        let address = listener.local_addr().expect("local OAuth stub address");
+        let server = std::thread::spawn(move || {
+            for index in 0..count {
+                let (mut stream, _) = listener.accept().expect("refresh request connects");
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).expect("refresh request reads");
+                    assert_ne!(read, 0, "client closed before sending request headers");
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                let body = format!(
+                    r#"{{"access_token":"fresh-access-{index}","refresh_token":"rotated-refresh-{index}","id_token":"fresh-id","token_type":"Bearer","expires_in":3600}}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("response headers write");
+                stream
+                    .write_all(body.as_bytes())
+                    .expect("response body write");
+            }
+        });
+
+        (format!("http://{address}"), server)
+    }
 
     #[test]
     fn periodic_refresh_is_a_noop_without_credentials() {
@@ -463,5 +666,88 @@ mod tests {
             manager.refresh_if_needed(),
             Err(TokenError::Auth(_))
         ));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_keeps_the_rotated_credentials_in_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.json");
+        let now = timeutil::now_unix();
+        let mut auth = stored();
+        auth.expires_at = Some(now + 3600);
+        auth.obtained_at = now;
+        store::save(&path, &auth).unwrap();
+
+        let (issuer, server) = oauth_stub(1);
+        let config = crate::config::Config::default();
+        let mut spec = crate::provider::spec_for(crate::provider::ProviderId::OpenAi, &config);
+        spec.issuer = issuer;
+        let client = OAuthClient::for_provider(&spec, &spec.entry_client_id);
+        let manager = TokenManager::new(path.clone(), client);
+
+        // The write cannot finish, so it fails.
+        let temporary = directory
+            .path()
+            .join(format!(".auth.json.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &temporary).expect("the write fails");
+
+        assert!(matches!(
+            manager.refresh_now(),
+            Err(TokenError::NotSaved(_))
+        ));
+        server.join().expect("OAuth stub finishes");
+
+        assert!(
+            std::fs::symlink_metadata(&temporary).is_err(),
+            "the temporary file was left behind"
+        );
+        // The provider rotated the refresh token, so the stored one is dead.
+        // The session keeps working with the credentials it holds.
+        let current = manager.current().unwrap().unwrap();
+        assert_eq!(current.access_token, "fresh-access-0");
+        assert_eq!(current.refresh_token.as_deref(), Some("rotated-refresh-0"));
+        assert_eq!(manager.access_token().unwrap(), "fresh-access-0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_write_replaces_the_remembered_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.json");
+        let now = timeutil::now_unix();
+        let mut auth = stored();
+        auth.expires_at = Some(now + 3600);
+        auth.obtained_at = now;
+        store::save(&path, &auth).unwrap();
+
+        let (issuer, server) = oauth_stub(2);
+        let config = crate::config::Config::default();
+        let mut spec = crate::provider::spec_for(crate::provider::ProviderId::OpenAi, &config);
+        spec.issuer = issuer;
+        let client = OAuthClient::for_provider(&spec, &spec.entry_client_id);
+        let manager = TokenManager::new(path.clone(), client);
+
+        let temporary = directory
+            .path()
+            .join(format!(".auth.json.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &temporary).expect("the write fails");
+        assert!(matches!(
+            manager.refresh_now(),
+            Err(TokenError::NotSaved(_))
+        ));
+
+        // The failed write left nothing behind, so the next refresh can be
+        // written again.
+        assert!(
+            std::fs::symlink_metadata(&temporary).is_err(),
+            "the temporary file was left behind"
+        );
+        assert!(manager.refresh_now().is_ok());
+        server.join().expect("OAuth stub finishes");
+
+        let current = manager.current().unwrap().unwrap();
+        assert_eq!(current.access_token, "fresh-access-1");
+        let stored = store::load(&path).unwrap().unwrap();
+        assert_eq!(stored.access_token, "fresh-access-1");
     }
 }
