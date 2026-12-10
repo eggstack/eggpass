@@ -34,8 +34,9 @@ Notable changes to eggpass are listed here. The format follows
 - Keep rotated credentials in memory when the credential file cannot be
   written. The provider rotates the refresh token during a refresh, so a failed
   write used to discard the only usable copy and break every later refresh.
-  The session keeps working with the new credentials, and `eggpass refresh`
-  reports that a new sign-in is needed to make them durable.
+  A daemon that refreshes the credential itself keeps working with the new
+  credentials, and `eggpass refresh` reports that a new sign-in is needed to
+  make them durable.
 - Remove the temporary credential file when a write fails, so the credentials
   directory holds only real credential files.
 - Serve the usage report as soon as the first pass finishes. A provider that

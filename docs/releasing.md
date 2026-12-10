@@ -114,10 +114,10 @@ The four installer files are auxiliary staging assets and are not members of
 
 Publishing the reviewed draft makes the binaries public and triggers
 `.github/workflows/publish-crates.yml`. That workflow checks that the package
-version matches the tag, runs `cargo package --locked --allow-dirty`, and then
-publishes `eggpass` to crates.io using the repository secret. Immediately
-before publishing, obtain fresh explicit human authorization for the exact tag
-and its crates.io consequence:
+version matches the tag, runs `cargo package --locked --allow-dirty -p eggpass`,
+and then publishes it with `cargo publish --locked -p eggpass` using the
+repository secret. Immediately before publishing, obtain fresh explicit human
+authorization for the exact tag and its crates.io consequence:
 
 ```sh
 set -eu

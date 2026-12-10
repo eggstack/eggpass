@@ -28,7 +28,7 @@ network interface.
 | Option | Meaning |
 | --- | --- |
 | `--config <PATH>` | Use a different TOML config file for this command. Other eggpass files stay in the usual data directory. |
-| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, `models`, or `usage`. |
+| `--provider <ID>` | Select `xai` or `openai` for `login`, `logout`, `refresh`, `models`, `usage`, or `probe`. |
 | `--verbose`, `-v` | Enable debug logging. |
 | `--help`, `-h` | Show help. |
 | `--version`, `-V` | Show the version. |
@@ -83,8 +83,11 @@ credentials; cancelling does nothing. A successful refresh stores rotated
 credentials. If the provider rejects the refresh, or the stored credentials
 have no refresh token, run `eggpass login --provider <ID>`. If the provider
 rotated the credentials but the credential file cannot be written, the command
-says the credentials could not be saved and asks for the same sign-in; the
-running daemon keeps the new credentials in memory until the next sign-in. The
+says the credentials could not be saved and asks for the same sign-in. Those
+credentials live only in the command that refreshed them, so they are lost when
+it exits and the stored refresh token stays dead. A running daemon that
+refreshes the credential itself and cannot write it keeps the new credentials
+in memory, so that session keeps working until the next sign-in. The
 command returns `1` when an explicitly selected provider cannot be refreshed.
 With no selected provider and no stored credentials, it prints `Not logged in.`
 and returns `0`.

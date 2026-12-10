@@ -15,10 +15,13 @@ client key is configured, add one; it takes effect on the next request.
 
 **Browser did not open during sign-in:** Login prints the URL. Open it
 manually, or use `eggpass login --provider xai --device` for x.ai device-code
-sign-in.
+sign-in. If the browser cannot reach the callback listener, copy the whole
+callback URL from its address bar and paste it into the waiting terminal;
+ChatGPT needs the full URL, not only the authorization code.
 
-**The x.ai sign-in page shows a code to copy:** Paste the code into the
-terminal and press Enter.
+**The sign-in page asks for a code:** The command prints the code as
+`Your code is: ...`. Open the page the command printed and enter that code
+there.
 
 ## Server and network
 
@@ -119,8 +122,8 @@ Cargo-managed. Run the `cargo install` command printed by the updater instead.
 published release to install.
 
 **The running version is newer than the published release:** The build may be a
-local or unreleased version. The updater will not replace it with an older
-published build unless you name that version explicitly.
+local or unreleased version. The updater refuses to downgrade and reports
+`refusing to downgrade`. Naming an older version does not change that.
 
 ## More help
 
