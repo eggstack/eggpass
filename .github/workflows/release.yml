@@ -26,7 +26,7 @@ jobs:
         env:
           EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: "set -euo pipefail\ntag=\"$EGGPACK_RELEASE_TAG\"\nif [ \"${#tag}\" -gt 255 ] || [ -z \"$tag\" ]; then\n  echo 'release tag is empty or oversized' >&2\n  exit 1\nfi\nref=\"refs/tags/$tag\"\ngit check-ref-format \"$ref\"\naskpass=\"$RUNNER_TEMP/eggpack-tag-askpass\"\nverify_repo=\"$RUNNER_TEMP/eggpack-tag-verify.git\"\ntrap 'rm -f -- \"$askpass\"' EXIT\ncat >\"$askpass\" <<'ASKPASS'\n#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' x-access-token ;;\n  *Password*) printf '%s\\n' \"$EGGPACK_GIT_TOKEN\" ;;\n  *) exit 1 ;;\nesac\nASKPASS\nchmod 700 \"$askpass\"\nremote=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git\"\nrefs=\"$(GIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git ls-remote --exit-code \"$remote\" \"$ref\" \"$ref^{}\")\"\ndirect=\npeeled=\nwhile IFS=\"$(printf '\\t')\" read -r oid name; do\n  case \"$name\" in\n    \"$ref\") [ -z \"$direct\" ] || { echo 'duplicate tag ref result' >&2; exit 1; }; direct=\"$oid\" ;;\n    \"$ref^{}\") [ -z \"$peeled\" ] || { echo 'duplicate peeled ref result' >&2; exit 1; }; peeled=\"$oid\" ;;\n    *) echo 'unexpected tag resolution result' >&2; exit 1 ;;\n  esac\ndone <<< \"$refs\"\nsource_sha=\"${peeled:-$direct}\"\nif [[ ! \"$source_sha\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo 'tag did not resolve to one full object OID' >&2\n  exit 1\nfi\ngit init --bare \"$verify_repo\" >/dev/null\nGIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git --git-dir=\"$verify_repo\" fetch --no-tags --depth=1 \"$remote\" \"$ref\" >/dev/null\nfetched_commit=\"$(git --git-dir=\"$verify_repo\" rev-parse --verify 'FETCH_HEAD^{commit}')\"\nif [ \"$fetched_commit\" != \"$source_sha\" ]; then\n  echo 'tag did not resolve to the advertised commit object' >&2\n  exit 1\nfi\nprintf 'source_sha=%s\\n' \"$source_sha\" >> \"$GITHUB_OUTPUT\"\n"
+        run: "set -euo pipefail\ntag=\"$EGGPACK_RELEASE_TAG\"\nif [ \"${#tag}\" -gt 255 ] || [ -z \"$tag\" ]; then\n  echo 'release tag is empty or oversized' >&2\n  exit 1\nfi\nif [ \"${#tag}\" -gt 64 ] || [[ ! \"$tag\" =~ ^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$ ]]; then\n  echo 'release_tag must be a canonical vX.Y.Z stable tag' >&2\n  exit 1\nfi\nexport LC_ALL=C\nversion=\"${tag#v}\"\nIFS='.' read -r major minor patch <<< \"$version\"\nfor component in \"$major\" \"$minor\" \"$patch\"; do\n  if [ \"${#component}\" -gt 20 ] || { [ \"${#component}\" -eq 20 ] && [[ \"$component\" > 18446744073709551615 ]]; }; then\n    echo 'release_tag numeric component is out of range' >&2\n    exit 1\n  fi\ndone\nref=\"refs/tags/$tag\"\ngit check-ref-format \"$ref\"\naskpass=\"$RUNNER_TEMP/eggpack-tag-askpass\"\nverify_repo=\"$RUNNER_TEMP/eggpack-tag-verify.git\"\ntrap 'rm -f -- \"$askpass\"' EXIT\ncat >\"$askpass\" <<'ASKPASS'\n#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' x-access-token ;;\n  *Password*) printf '%s\\n' \"$EGGPACK_GIT_TOKEN\" ;;\n  *) exit 1 ;;\nesac\nASKPASS\nchmod 700 \"$askpass\"\nremote=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git\"\nrefs=\"$(GIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git ls-remote --exit-code \"$remote\" \"$ref\" \"$ref^{}\")\"\ndirect=\npeeled=\nwhile IFS=\"$(printf '\\t')\" read -r oid name; do\n  case \"$name\" in\n    \"$ref\") [ -z \"$direct\" ] || { echo 'duplicate tag ref result' >&2; exit 1; }; direct=\"$oid\" ;;\n    \"$ref^{}\") [ -z \"$peeled\" ] || { echo 'duplicate peeled ref result' >&2; exit 1; }; peeled=\"$oid\" ;;\n    *) echo 'unexpected tag resolution result' >&2; exit 1 ;;\n  esac\ndone <<< \"$refs\"\nsource_sha=\"${peeled:-$direct}\"\nif [[ ! \"$source_sha\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo 'tag did not resolve to one full object OID' >&2\n  exit 1\nfi\ngit init --bare \"$verify_repo\" >/dev/null\nGIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git --git-dir=\"$verify_repo\" fetch --no-tags --depth=1 \"$remote\" \"$ref\" >/dev/null\nfetched_commit=\"$(git --git-dir=\"$verify_repo\" rev-parse --verify 'FETCH_HEAD^{commit}')\"\nif [ \"$fetched_commit\" != \"$source_sha\" ]; then\n  echo 'tag did not resolve to the advertised commit object' >&2\n  exit 1\nfi\nprintf 'source_sha=%s\\n' \"$source_sha\" >> \"$GITHUB_OUTPUT\"\n"
       - name: Check out source
         uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
         with:
@@ -86,7 +86,7 @@ jobs:
           EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
         run: |
           head_sha="$(git rev-parse --verify HEAD^{commit})"
-          'eggpack' 'ci' '_resolve-release' '--contract' 'release/eggpack/distribution.toml' '--pack-config' 'release/eggpack/pack.toml' '--build-bindings' 'release/eggpack/build-bindings.toml' '--qualification-bindings' 'release/eggpack/qualification-bindings.toml' '--consumer-validators' 'release/eggpack/consumer-validators.json' '--selected' 'linux-x64,linux-arm64,macos-x64,macos-arm64,windows-x64' '--tag' "$EGGPACK_RELEASE_TAG" '--source-revision' "$head_sha" '--template' 'release/eggpack/github-template.json' '--source-root' '${{ github.workspace }}' '--output-plan' './eggpack-runtime/release-plan.json' '--output-ci-plan' './eggpack-runtime/release-ci-plan.json' '--output-github-policy' './eggpack-runtime/github-draft.json'
+          'eggpack' 'ci' '_resolve-release' '--contract' 'release/eggpack/distribution.toml' '--pack-config' 'release/eggpack/pack.toml' '--build-bindings' 'release/eggpack/build-bindings.toml' '--qualification-bindings' 'release/eggpack/qualification-bindings.toml' '--consumer-validators' 'release/eggpack/consumer-validators.json' '--selected' 'linux-x64,linux-arm64,macos-x64,macos-arm64,windows-x64' '--tag' "$EGGPACK_RELEASE_TAG" '--source-revision' "$head_sha" '--template' 'release/eggpack/github-template.json' '--source-root' '${{ github.workspace }}' '--output-plan' './eggpack-runtime/release-plan.json' '--output-ci-plan' './eggpack-runtime/release-ci-plan.json' '--output-github-policy' './eggpack-runtime/github-draft.json' '--identity-mode' 'v_prefixed_stable_semver'
       - name: Upload runtime release identity
         uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
         with:
@@ -140,7 +140,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Build "aarch64-apple-darwin / eggpass"
         shell: bash
         env:
@@ -202,7 +204,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Build "aarch64-unknown-linux-gnu / eggpass"
         shell: bash
         env:
@@ -264,7 +268,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Build "x86_64-apple-darwin / eggpass"
         shell: bash
         env:
@@ -326,7 +332,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Build "x86_64-pc-windows-msvc / eggpass"
         shell: bash
         env:
@@ -388,7 +396,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Build "x86_64-unknown-linux-gnu / eggpass"
         shell: bash
         env:
@@ -442,7 +452,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download build handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -496,7 +508,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download build handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -550,7 +564,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download build handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -604,7 +620,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download build handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -658,7 +676,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download build handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -712,7 +732,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -769,7 +791,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -826,7 +850,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -883,7 +909,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -940,7 +968,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification handoff
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -996,7 +1026,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification "aarch64-apple-darwin"
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -1090,7 +1122,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download qualification "aarch64-apple-darwin"
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:
@@ -1169,7 +1203,7 @@ jobs:
           EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EGGPACK_EXPECTED_SOURCE_SHA: "${{ needs.resolve.outputs.source_sha }}"
-        run: "set -euo pipefail\ntag=\"$EGGPACK_RELEASE_TAG\"\nif [ \"${#tag}\" -gt 255 ] || [ -z \"$tag\" ]; then\n  echo 'release tag is empty or oversized' >&2\n  exit 1\nfi\nref=\"refs/tags/$tag\"\ngit check-ref-format \"$ref\"\naskpass=\"$RUNNER_TEMP/eggpack-tag-askpass\"\nverify_repo=\"$RUNNER_TEMP/eggpack-tag-verify.git\"\ntrap 'rm -f -- \"$askpass\"' EXIT\ncat >\"$askpass\" <<'ASKPASS'\n#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' x-access-token ;;\n  *Password*) printf '%s\\n' \"$EGGPACK_GIT_TOKEN\" ;;\n  *) exit 1 ;;\nesac\nASKPASS\nchmod 700 \"$askpass\"\nremote=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git\"\nrefs=\"$(GIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git ls-remote --exit-code \"$remote\" \"$ref\" \"$ref^{}\")\"\ndirect=\npeeled=\nwhile IFS=\"$(printf '\\t')\" read -r oid name; do\n  case \"$name\" in\n    \"$ref\") [ -z \"$direct\" ] || { echo 'duplicate tag ref result' >&2; exit 1; }; direct=\"$oid\" ;;\n    \"$ref^{}\") [ -z \"$peeled\" ] || { echo 'duplicate peeled ref result' >&2; exit 1; }; peeled=\"$oid\" ;;\n    *) echo 'unexpected tag resolution result' >&2; exit 1 ;;\n  esac\ndone <<< \"$refs\"\nsource_sha=\"${peeled:-$direct}\"\nif [[ ! \"$source_sha\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo 'tag did not resolve to one full object OID' >&2\n  exit 1\nfi\ngit init --bare \"$verify_repo\" >/dev/null\nGIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git --git-dir=\"$verify_repo\" fetch --no-tags --depth=1 \"$remote\" \"$ref\" >/dev/null\nfetched_commit=\"$(git --git-dir=\"$verify_repo\" rev-parse --verify 'FETCH_HEAD^{commit}')\"\nif [ \"$fetched_commit\" != \"$source_sha\" ]; then\n  echo 'tag did not resolve to the advertised commit object' >&2\n  exit 1\nfi\nif [ \"$source_sha\" != \"$EGGPACK_EXPECTED_SOURCE_SHA\" ]; then\n  echo 'release tag moved after preflight resolution' >&2\n  exit 1\nfi\n"
+        run: "set -euo pipefail\ntag=\"$EGGPACK_RELEASE_TAG\"\nif [ \"${#tag}\" -gt 255 ] || [ -z \"$tag\" ]; then\n  echo 'release tag is empty or oversized' >&2\n  exit 1\nfi\nif [ \"${#tag}\" -gt 64 ] || [[ ! \"$tag\" =~ ^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$ ]]; then\n  echo 'release_tag must be a canonical vX.Y.Z stable tag' >&2\n  exit 1\nfi\nexport LC_ALL=C\nversion=\"${tag#v}\"\nIFS='.' read -r major minor patch <<< \"$version\"\nfor component in \"$major\" \"$minor\" \"$patch\"; do\n  if [ \"${#component}\" -gt 20 ] || { [ \"${#component}\" -eq 20 ] && [[ \"$component\" > 18446744073709551615 ]]; }; then\n    echo 'release_tag numeric component is out of range' >&2\n    exit 1\n  fi\ndone\nref=\"refs/tags/$tag\"\ngit check-ref-format \"$ref\"\naskpass=\"$RUNNER_TEMP/eggpack-tag-askpass\"\nverify_repo=\"$RUNNER_TEMP/eggpack-tag-verify.git\"\ntrap 'rm -f -- \"$askpass\"' EXIT\ncat >\"$askpass\" <<'ASKPASS'\n#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' x-access-token ;;\n  *Password*) printf '%s\\n' \"$EGGPACK_GIT_TOKEN\" ;;\n  *) exit 1 ;;\nesac\nASKPASS\nchmod 700 \"$askpass\"\nremote=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git\"\nrefs=\"$(GIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git ls-remote --exit-code \"$remote\" \"$ref\" \"$ref^{}\")\"\ndirect=\npeeled=\nwhile IFS=\"$(printf '\\t')\" read -r oid name; do\n  case \"$name\" in\n    \"$ref\") [ -z \"$direct\" ] || { echo 'duplicate tag ref result' >&2; exit 1; }; direct=\"$oid\" ;;\n    \"$ref^{}\") [ -z \"$peeled\" ] || { echo 'duplicate peeled ref result' >&2; exit 1; }; peeled=\"$oid\" ;;\n    *) echo 'unexpected tag resolution result' >&2; exit 1 ;;\n  esac\ndone <<< \"$refs\"\nsource_sha=\"${peeled:-$direct}\"\nif [[ ! \"$source_sha\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo 'tag did not resolve to one full object OID' >&2\n  exit 1\nfi\ngit init --bare \"$verify_repo\" >/dev/null\nGIT_ASKPASS=\"$askpass\" GIT_TERMINAL_PROMPT=0 EGGPACK_GIT_TOKEN=\"$GITHUB_TOKEN\" git --git-dir=\"$verify_repo\" fetch --no-tags --depth=1 \"$remote\" \"$ref\" >/dev/null\nfetched_commit=\"$(git --git-dir=\"$verify_repo\" rev-parse --verify 'FETCH_HEAD^{commit}')\"\nif [ \"$fetched_commit\" != \"$source_sha\" ]; then\n  echo 'tag did not resolve to the advertised commit object' >&2\n  exit 1\nfi\nif [ \"$source_sha\" != \"$EGGPACK_EXPECTED_SOURCE_SHA\" ]; then\n  echo 'release tag moved after preflight resolution' >&2\n  exit 1\nfi\n"
       - name: Check out source
         uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
         with:
@@ -1200,7 +1234,9 @@ jobs:
           eggpack --version
       - name: Verify checked-out release source
         shell: bash
-        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json'"
+        env:
+          EGGPACK_RELEASE_TAG: "${{ inputs.release_tag }}"
+        run: "'eggpack' 'ci' '_verify-source' '--release-plan' 'eggpack-runtime/release-plan.json' '--github-policy' 'eggpack-runtime/github-draft.json' '--expected-tag' \"$EGGPACK_RELEASE_TAG\" '--source-root' '${{ github.workspace }}'"
       - name: Download finalized release
         uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
         with:

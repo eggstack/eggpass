@@ -51,6 +51,7 @@
     "package": "eggpack-cli",
     "install_timeout_minutes": 30
   },
+  "release_identity_mode": "v_prefixed_stable_semver",
   "release_inputs": {
     "contract": "release/eggpack/distribution.toml",
     "release_plan": "release/eggpack/runtime/release-plan.json",

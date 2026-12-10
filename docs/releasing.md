@@ -24,6 +24,13 @@ publication.
 | Manifest `source_revision` | Full commit SHA peeled from the tag |
 | Manifest file | `release-manifest.json` |
 
+The checked-in Eggpack policy sets `release_identity_mode` to
+`v_prefixed_stable_semver` in `release/eggpack/github-policy.json`. The
+generated workflow maps the `vX.Y.Z` source tag to the plain `X.Y.Z` manifest
+release id, so the staged manifest already carries the identity this guide
+requires and needs no manual correction. The source tag, the 40-character
+source revision, and the manifest release id stay separate facts.
+
 The release contains these five binary assets, a matching `.sha256` sidecar
 for each, `release-manifest.json`, and four auxiliary installer assets:
 
