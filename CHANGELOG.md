@@ -4,6 +4,25 @@ Notable changes to eggpass are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-11
+
+### Changed
+
+- Update the direct dependencies to their newest patch releases: `rand` 0.10.5,
+  `sha2` 0.11.3, `toml` 1.2.3, `zeroize` 1.9.2, `webbrowser` 1.2.8,
+  `form_urlencoded` 1.2.3, and `nix` 0.31.4.
+- Track the `eggress` 1.0.13 line. The reverse-client wire format and API are
+  unchanged, so the EggPool client behaves exactly as before.
+- Refresh the transitive dependency set, including `hyper` 1.13.1, `http`
+  1.6.0, and `rustls` 0.23.48.
+
+### Notes
+
+- `ureq` stays at 3.5.2 on purpose. Its 3.6.0 release moves the default TLS
+  provider from `ring` to `aws-lc-rs`, which adds the `aws-lc-sys` C library
+  and `cmake` as build dependencies. A consumer installing the published crate
+  would then need a C toolchain, so the provider swap ships on its own.
+
 ## [0.1.6] - 2026-12-11
 
 ### Changed
@@ -279,7 +298,8 @@ First release of the local OpenAI-compatible proxy for Grok and ChatGPT.
 - The project was renamed from `grokproxy` to `eggpass`. Existing data is
   copied to `~/.config/eggpass`; the old directory is left in place.
 
-[Unreleased]: https://github.com/eggstack/eggpass/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/eggstack/eggpass/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/eggstack/eggpass/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/eggstack/eggpass/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/eggstack/eggpass/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/eggstack/eggpass/compare/v0.1.3...v0.1.4

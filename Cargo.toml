@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "eggpass"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, local, OpenAI-compatible proxy for Grok and ChatGPT, authenticated with your own subscription over OAuth"
@@ -36,7 +36,7 @@ include = [
 eggpass-auth = { version = "0.1.2", path = "crates/eggpass-auth" }
 base64 = "0.23.1"
 # Exact Eggress reverse-client wire/API line used by EggPool.
-eggress-protocol-reverse = "=1.0.12"
+eggress-protocol-reverse = "=1.0.13"
 dirs = "7.0.0"
 # Self-update mechanics. Acquisition, transport, release-manifest projection,
 # digest binding, staging, locking, and rollback are owned by the published
@@ -62,25 +62,32 @@ eggup-eggfetch = "0.2.2"
 # version churn. `nix`'s own `time` feature was checked and does not expose
 # `localtime_r`, so `nix` cannot do this.
 libc = "0.2.191"
-rand = "0.10.3"
+rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 signal-hook = "0.4.6"
-toml = "1.2.1"
+toml = "1.2.3"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-ureq = "3.5.2"
+# Blocking HTTP client for the release and provider paths.
+#
+# Held at 3.5.2 on purpose: 3.6.0 moves the default TLS provider from
+# `ring` to `aws-lc-rs`, which adds the `aws-lc-sys` C library and `cmake`
+# as build dependencies. A consumer installing the published crate would
+# then need a C toolchain, so the provider swap ships on its own once the
+# release builds prove it on every target.
+ureq = "=3.5.2"
 # WHATWG parser for the device-flow URL check. Pinned exact because the
 # check is the parser itself; 2.5.9 carries the fix for RUSTSEC-2026-0592.
 url = "=2.5.9"
-webbrowser = "1.2.7"
+webbrowser = "1.2.8"
 # Clear one-time enrollment and private-key buffers after use.
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
 # Unix-only process management and raw-terminal support.
 daemonize = "0.5.0"
-nix = { version = "0.31.3", features = ["signal", "process", "term"] }
+nix = { version = "0.31.4", features = ["signal", "process", "term"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
