@@ -4,6 +4,27 @@ Notable changes to eggpass are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-11
+
+### Changed
+
+- Stage the release manifest with a plain `release_id`. The checked-in Eggpack
+  policy now sets `v_prefixed_stable_semver`, so the `vX.Y.Z` source tag maps
+  to the `X.Y.Z` manifest identity while the tag and the source revision keep
+  their own values. A staged manifest no longer needs a manual correction
+  before publication.
+- The regenerated release workflow requires the release tag to be a canonical
+  `vX.Y.Z` stable tag, and every job re-checks the expected tag against the
+  resolved source revision.
+
+### Security
+
+- Update `serde_json` to 1.0.157 for RUSTSEC-2026-0650, RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0659.
+- Update `url` to 2.5.9 for RUSTSEC-2026-0592.
+- Update `serde` to 1.0.230 and `pin-project-lite` to 0.2.19, which are no
+  longer yanked.
+
 ## [0.1.5] - 2026-12-10
 
 ### Added
@@ -258,7 +279,8 @@ First release of the local OpenAI-compatible proxy for Grok and ChatGPT.
 - The project was renamed from `grokproxy` to `eggpass`. Existing data is
   copied to `~/.config/eggpass`; the old directory is left in place.
 
-[Unreleased]: https://github.com/eggstack/eggpass/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/eggstack/eggpass/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/eggstack/eggpass/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/eggstack/eggpass/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/eggstack/eggpass/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/eggstack/eggpass/compare/v0.1.2...v0.1.3

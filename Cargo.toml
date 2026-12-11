@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "eggpass"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, local, OpenAI-compatible proxy for Grok and ChatGPT, authenticated with your own subscription over OAuth"
@@ -63,16 +63,16 @@ eggup-eggfetch = "0.2.2"
 # `localtime_r`, so `nix` cannot do this.
 libc = "0.2.191"
 rand = "0.10.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.1"
 signal-hook = "0.4.6"
 toml = "1.2.1"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 ureq = "3.5.2"
-# WHATWG parser for the device-flow URL check. Pinned to the copy already
-# in Cargo.lock; the check is the parser, so do not bump it in passing.
-url = "=2.5.8"
+# WHATWG parser for the device-flow URL check. Pinned exact because the
+# check is the parser itself; 2.5.9 carries the fix for RUSTSEC-2026-0592.
+url = "=2.5.9"
 webbrowser = "1.2.7"
 # Clear one-time enrollment and private-key buffers after use.
 zeroize = "1.9.1"
