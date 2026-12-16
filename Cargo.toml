@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/eggpass-auth"]
+members = ["crates/eggpass-auth", "crates/eggpass-provider"]
 resolver = "3"
 
 [package]
@@ -34,6 +34,7 @@ include = [
 
 [dependencies]
 eggpass-auth = { version = "0.1.2", path = "crates/eggpass-auth" }
+eggpass-provider = { version = "0.1.0", path = "crates/eggpass-provider" }
 base64 = "0.23.1"
 # Exact Eggress reverse-client wire/API line used by EggPool.
 eggress-protocol-reverse = "=1.0.13"

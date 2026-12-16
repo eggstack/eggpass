@@ -36,7 +36,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run the tests
-        run: cargo test --all-targets --locked
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Package eggpass-provider
+        run: cargo package --locked --allow-dirty -p eggpass-provider
 
       - name: Package eggpass-auth
         run: cargo package --locked --allow-dirty -p eggpass-auth
@@ -45,6 +48,7 @@ jobs:
         run: >-
           cargo package --locked --allow-dirty -p eggpass
           --config 'patch.crates-io.eggpass-auth.path="crates/eggpass-auth"'
+          --config 'patch.crates-io.eggpass-provider.path="crates/eggpass-provider"'
 
       - name: Build the release binary
         run: cargo build --release --locked
@@ -71,7 +75,7 @@ jobs:
 
       - name: Run Windows tests
         shell: bash
-        run: cargo +'1.89.0' test --all-targets --locked --target x86_64-pc-windows-msvc
+        run: cargo +'1.89.0' test --workspace --all-targets --locked --target x86_64-pc-windows-msvc
 
       - name: Build Windows release binary
         shell: bash

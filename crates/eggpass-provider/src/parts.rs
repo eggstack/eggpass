@@ -1,6 +1,6 @@
 //! Centralizes content-part shape mappings between Chat Completions and Responses.
 
-use super::translate::TranslateError;
+use crate::translate::TranslateError;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

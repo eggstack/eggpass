@@ -9,7 +9,6 @@ pub mod http;
 pub mod inference;
 pub mod media;
 pub mod models;
-pub mod parts;
 pub mod router;
 pub mod sse;
 pub mod translate;

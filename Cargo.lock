@@ -351,6 +351,7 @@ dependencies = [
  "daemonize",
  "dirs",
  "eggpass-auth",
+ "eggpass-provider",
  "eggress-protocol-reverse",
  "eggup-acquisition",
  "eggup-core",
@@ -389,6 +390,15 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "eggpass-provider"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

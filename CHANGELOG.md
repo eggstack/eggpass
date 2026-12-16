@@ -4,6 +4,21 @@ Notable changes to eggpass are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add `eggpass-provider`, a protocol-only crate containing provider identities and
+  request policies, catalogue normalization, content-part mapping, and Chat
+  Completions/Responses translation with an incremental `ResponsesToChat`
+  translator. Embedders share the same implementation as the `eggpass` binary.
+
+### Changed
+
+- Move the shared provider protocol out of the binary's `server` and `provider`
+  modules. The binary keeps its configuration-bound OAuth specs and re-exports the
+  shared types.
+
 ## [0.1.7] - 2026-12-11
 
 ### Changed
