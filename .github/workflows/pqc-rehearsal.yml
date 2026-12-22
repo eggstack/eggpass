@@ -23,11 +23,12 @@ jobs:
           toolchain: "1.89.0"
       - name: Resolve staging manifest and exercise OAuth library
         run: |
-          cargo check -p eggpass-auth --all-targets
-          git diff -- Cargo.lock
+          cargo check -p eggpass-auth --all-targets --locked
+          git diff --exit-code -- Cargo.lock
           cargo test -p eggpass-auth --all-targets --locked
           cargo build -p eggpass-auth --example pqc_rehearsal --locked
       - name: Test actual client against frozen disposable upstream peer
         run: |
+          cp scripts/pqc-loopback-peer.rs .qualification/eggfetch/crates/eggfetch-cli/examples/pqc_release_peer.rs
           cargo build --manifest-path .qualification/eggfetch/Cargo.toml --locked -p eggfetch-cli --example pqc_release_peer
           python3 scripts/pqc-rehearsal.py target/debug/examples/pqc_rehearsal .qualification/eggfetch/target/debug/examples/pqc_release_peer
