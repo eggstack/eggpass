@@ -14,7 +14,7 @@ include = ["/src", "/README.md", "/LICENSE", "/examples"]
 
 [dependencies]
 base64 = "0.23.1"
-eggfetch-core = { version = "0.4.1", default-features = false, features = ["native-http1", "tls-rustls"] }
+eggfetch-core = { git = "https://github.com/eggstack/eggfetch.git", rev = "4807aa17d3a986ccd43b47821133c9fac01242f2", default-features = false, features = ["native-http1", "tls-rustls", "tls-aws-lc-pqc"] }
 form_urlencoded = "1.2.3"
 http = "1"
 http-body-util = "0.1"

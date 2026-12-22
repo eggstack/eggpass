@@ -1,0 +1,33 @@
+name: EggPass isolated hybrid OAuth rehearsal
+on:
+  push:
+    branches: [work/eggfetch-pqc-oauth-rehearsal]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: eggstack/eggfetch
+          ref: 4807aa17d3a986ccd43b47821133c9fac01242f2
+          path: .qualification/eggfetch
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.89.0"
+      - name: Resolve staging manifest and exercise OAuth library
+        run: |
+          cargo check -p eggpass-auth --all-targets
+          git diff -- Cargo.lock
+          cargo test -p eggpass-auth --all-targets --locked
+          cargo build -p eggpass-auth --example pqc_rehearsal --locked
+      - name: Test actual client against frozen disposable upstream peer
+        run: |
+          cargo build --manifest-path .qualification/eggfetch/Cargo.toml --locked -p eggfetch-cli --example pqc_release_peer
+          python3 scripts/pqc-rehearsal.py target/debug/examples/pqc_rehearsal .qualification/eggfetch/target/debug/examples/pqc_release_peer
