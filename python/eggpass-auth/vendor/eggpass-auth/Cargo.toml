@@ -12,9 +12,12 @@ keywords = ["oauth", "authentication", "async"]
 categories = ["asynchronous", "authentication"]
 include = ["/src", "/README.md", "/LICENSE", "/examples"]
 
+[features]
+native-roots = ["eggfetch-core/tls-native-roots"]
+
 [dependencies]
 base64 = "0.23.1"
-eggfetch-core = { version = "0.4.1", default-features = false, features = ["native-http1", "tls-rustls"] }
+eggfetch-core = { version = "0.5.0", default-features = false, features = ["native-http1", "tls-rustls"] }
 form_urlencoded = "1.2.3"
 http = "1"
 http-body-util = "0.1"

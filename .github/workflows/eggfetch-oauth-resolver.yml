@@ -1,0 +1,43 @@
+name: Resolve EggPass registry-only OAuth upgrade
+on:
+  push:
+    branches: [work/eggfetch-0.5.0-oauth-resolver]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.89.0'
+      - name: Resolve exact checked-out workspace manifests and record generated lock differences
+        run: |
+          cargo metadata --format-version 1 >/dev/null
+          cargo metadata --manifest-path python/eggpass-auth/Cargo.toml --format-version 1 >/dev/null
+          git diff -- Cargo.lock python/eggpass-auth/Cargo.lock
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib,tomllib
+          for p in (Path("Cargo.lock"), Path("python/eggpass-auth/Cargo.lock")):
+              data=p.read_bytes(); packages=tomllib.loads(data.decode())["package"]
+              assert all("source" not in x or x["source"]=="registry+https://github.com/rust-lang/crates.io-index" for x in packages)
+              print("LOCK",p,hashlib.sha256(data).hexdigest(),len(data))
+              for x in packages:
+                  if x["name"].startswith(("eggfetch", "eggup", "aws-lc", "eggnet-tls")):
+                      print("RESOLVED",p,x["name"],x["version"],x.get("checksum",""))
+          PY
+      - name: Prove CLI-only native roots and Python lean graph
+        run: |
+          cargo tree --locked -e features -i eggfetch-core@0.5.0
+          cargo tree --manifest-path python/eggpass-auth/Cargo.toml --locked -e features -i eggfetch-core@0.5.0
+      - name: Native Rust 1.89 OAuth tests, CLI and Python checks
+        run: |
+          cargo test -p eggpass-auth --all-targets --locked
+          cargo check -p eggpass --all-targets --locked
+          python3 python/eggpass-auth/tools/sync_core.py --check
+          cargo test --manifest-path python/eggpass-auth/Cargo.toml --workspace --all-targets --locked
