@@ -59,10 +59,12 @@ def run_probe(binary, ca, cert, key, mode, success, label):
                     connection.settimeout(5)
                     try:
                         tls = context.wrap_socket(connection, server_side=True)
-                    except ssl.SSLError:
+                    except ssl.SSLError as error:
+                        print("Fixture TLS rejection", label, error.reason, flush=True)
                         results.put("handshake-rejected")
                         return
                     with tls:
+                        print("Fixture TLS accepted", label, tls.version(), tls.selected_alpn_protocol(), flush=True)
                         assert tls.selected_alpn_protocol() == "http/1.1"
                         read_request(tls)
                         tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -73,11 +75,11 @@ def run_probe(binary, ca, cert, key, mode, success, label):
 
         worker = threading.Thread(target=serve, daemon=True)
         worker.start()
-        subprocess.run(
+        completed = subprocess.run(
             [str(binary), f"https://{address[0]}:{address[1]}",
              str(ca) if mode == "explicit" else "default",
              "success" if success else "reject"],
-            check=True, timeout=12,
+            check=False, timeout=12,
         )
         worker.join(8)
         assert not worker.is_alive(), "fixture did not terminate"
@@ -85,6 +87,7 @@ def run_probe(binary, ca, cert, key, mode, success, label):
         if isinstance(observed, BaseException):
             raise observed
         assert observed == ("request-observed" if success else "handshake-rejected"), (label, observed)
+        completed.check_returncode()
         print("PASS", label, observed, flush=True)
 
 
