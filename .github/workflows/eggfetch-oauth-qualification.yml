@@ -1,0 +1,58 @@
+name: Isolated EggPass registry OAuth qualification
+on:
+  push:
+    branches: [work/eggfetch-0.5.0-oauth-qualification]
+permissions:
+  contents: read
+jobs:
+  local-https:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.89.0'
+      - name: Verify exact candidate plus fixture-only files
+        run: |
+          git diff --name-only 602e13d596f48f78043742b28169cb91c4bd8d1b --
+          test "$(git diff --name-only 602e13d596f48f78043742b28169cb91c4bd8d1b -- | sort)" = "$(printf '%s\n' .github/workflows/eggfetch-oauth-qualification.yml examples/oauth_registry_cli_probe.rs python/eggpass-auth/vendor/eggpass-auth/examples/oauth_registry_lean_probe.rs scripts/oauth-registry-loopback.py | sort)"
+      - name: Assert effective production feature graphs
+        run: |
+          cargo tree --locked -p eggpass -e features -i eggfetch-core@0.5.0 > "$RUNNER_TEMP/eggpass-cli-graph"
+          cargo tree --locked --manifest-path python/eggpass-auth/Cargo.toml -p eggpass-auth-python -e features -i eggfetch-core@0.5.0 > "$RUNNER_TEMP/eggpass-python-graph"
+          cat "$RUNNER_TEMP/eggpass-cli-graph" "$RUNNER_TEMP/eggpass-python-graph"
+          grep -F 'eggfetch-core feature "tls-native-roots"' "$RUNNER_TEMP/eggpass-cli-graph"
+          if grep -F 'eggfetch-core feature "tls-native-roots"' "$RUNNER_TEMP/eggpass-python-graph"; then exit 1; fi
+          if grep -E 'eggfetch-core feature "(tls-aws-lc-pqc|http3|default)"' "$RUNNER_TEMP/eggpass-cli-graph" "$RUNNER_TEMP/eggpass-python-graph"; then exit 1; fi
+      - name: Native workspace and lean auth tests with the actual lockfiles
+        run: |
+          cargo test --workspace --all-targets --locked
+          cargo test --manifest-path python/eggpass-auth/Cargo.toml --workspace --all-targets --locked
+          cargo build -p eggpass --example oauth_registry_cli_probe --locked
+          cargo build --manifest-path python/eggpass-auth/Cargo.toml -p eggpass-auth --example oauth_registry_lean_probe --locked
+          git diff --exit-code -- Cargo.lock python/eggpass-auth/Cargo.lock
+      - name: Exercise actual CLI and lean OAuth HTTPS over generated loopback-only fixtures
+        run: |
+          set -eu
+          fixtures="$(mktemp -d)"
+          installed="/usr/local/share/ca-certificates/eggpass-registry-fixture-${GITHUB_RUN_ID}.crt"
+          trap 'if [ -f "$installed" ]; then sudo rm -f "$installed"; sudo update-ca-certificates >/dev/null; fi; rm -rf "$fixtures"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj '/CN=EggPass isolated OAuth fixture CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$fixtures/ca.key" -out "$fixtures/ca.crt"
+          for flavor in good bad; do
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=fixture-$flavor" -keyout "$fixtures/$flavor.key" -out "$fixtures/$flavor.csr"
+            if [ "$flavor" = good ]; then san='IP:127.0.0.1'; else san='DNS:wrong.invalid'; fi
+            printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$san" > "$fixtures/$flavor.ext"
+            openssl x509 -req -sha256 -days 1 -in "$fixtures/$flavor.csr" -CA "$fixtures/ca.crt" -CAkey "$fixtures/ca.key" -CAcreateserial -extfile "$fixtures/$flavor.ext" -out "$fixtures/$flavor.crt"
+          done
+          openssl verify -CAfile "$fixtures/ca.crt" "$fixtures/good.crt" "$fixtures/bad.crt"
+          cli="$PWD/target/debug/examples/oauth_registry_cli_probe"
+          lean="$PWD/python/eggpass-auth/target/debug/examples/oauth_registry_lean_probe"
+          python3 scripts/oauth-registry-loopback.py before "$cli" "$lean" "$fixtures"
+          test ! -e "$installed"
+          sudo install -m 0644 "$fixtures/ca.crt" "$installed"
+          sudo update-ca-certificates >/dev/null
+          python3 scripts/oauth-registry-loopback.py after "$cli" "$lean" "$fixtures"
