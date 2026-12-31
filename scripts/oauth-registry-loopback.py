@@ -65,7 +65,8 @@ def run_probe(binary, ca, cert, key, mode, success, label):
                         return
                     with tls:
                         print("Fixture TLS accepted", label, tls.version(), tls.selected_alpn_protocol(), flush=True)
-                        assert tls.selected_alpn_protocol() == "http/1.1"
+                        # hyper-rustls H1-only leaves ALPN empty; require actual H1 request below.
+                        assert tls.selected_alpn_protocol() in (None, "http/1.1")
                         read_request(tls)
                         tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                                     b"Content-Length: 2\r\nConnection: close\r\n\r\n{}")
