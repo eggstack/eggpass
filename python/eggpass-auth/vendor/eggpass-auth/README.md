@@ -2,7 +2,8 @@
 
 Async OAuth authentication primitives for applications using Eggfetch. The
 crate is versioned independently from the Eggpass CLI and accepts an Eggfetch
-0.4 `Client` owned by the caller.
+0.5 `Client` owned by the caller. Use the exported `EggfetchClient` alias or
+an Eggfetch 0.5 client; a 0.4 client is a different Rust type.
 
 ## Boundary
 
@@ -88,6 +89,14 @@ does not provide a cross-process lock. The crate has no built-in filesystem
 adapter.
 
 ## HTTP safety defaults
+
+The library keeps the explicitly selected HTTP/1.1 and rustls features with
+Eggfetch defaults disabled. The standalone and Python builds use packaged
+WebPKI roots by default. The optional `native-roots` feature forwards to
+Eggfetch's `tls-native-roots` feature; the Eggpass CLI enables it to retain its
+existing native-root-with-WebPKI-fallback policy. As with other Cargo features,
+an embedding workspace can also enable native roots through feature unification.
+Caller-provided TLS configuration remains authoritative.
 
 Each request sets finite Eggfetch phase and total timeouts (pool 10 seconds,
 connect and write 15, read 30, total 60) and caps decoded response bodies at
