@@ -55,6 +55,14 @@ async fn read_request(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 async fn write_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
+    write_response_result(stream, status, body).await.unwrap();
+}
+
+async fn write_response_result(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         302 => "Found",
@@ -66,9 +74,9 @@ async fn write_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    stream.flush().await.unwrap();
+    stream.write_all(response.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
 }
 
 fn authorization_query(url: &str) -> std::collections::HashMap<String, String> {
@@ -387,7 +395,16 @@ async fn request_deadline_is_normalized_without_transport_details() {
         let (mut stream, _) = listener.accept().await.unwrap();
         let _ = read_request(&mut stream).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let _ = write_response(&mut stream, 200, br#"{"access_token":"late"}"#).await;
+        // The caller deliberately expires its deadline before this response.
+        // Only this fixture accepts an already-disconnected client.
+        if let Err(error) =
+            write_response_result(&mut stream, 200, br#"{"access_token":"late"}"#).await
+        {
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ));
+        }
     });
     let oauth = oauth(&format!("http://{address}"), Client::new())
         .with_options(options(Duration::from_millis(50), 4096))
